@@ -1017,6 +1017,8 @@ class CompaniesPageOut(ApiModel):
     offset: int
     counts: dict[str, int]
     sources: list[str]
+    # Companies per ICP (by ICP id; "none" for those with no ICP), for the ICP picker.
+    icp_counts: dict[str, int] = {}
 
 
 class CompanyBriefOut(ApiModel):
@@ -1779,7 +1781,7 @@ class QuickstartIn(ApiModel):
     radius_miles: float = Field(default=10, ge=1, le=50)
     # Google charges per request; each returns up to 20 businesses (plus one lookup per place).
     google_requests: int = Field(default=20, ge=2, le=100)
-    companies: int = Field(default=10, ge=1, le=2000)  # how many of those to verify (up to 100 from Google Maps)
+    companies: int = Field(default=10, ge=1, le=2000)  # how many of those to verify
     # Google Maps: when fewer than this many qualify, verify more of what the search found until this many do or none
     # are left. At most `companies`. None: verify `companies` and stop there.
     min_verified: int | None = Field(default=None, ge=1, le=2000)
@@ -1866,6 +1868,30 @@ class QuickstartCompanyOut(ApiModel):
     status: str  # found | qualified | not_fit | error
     reason: str | None
     score: int | None
+
+
+class QuickstartCompanyRowOut(ApiModel):
+    """A company a run took, as a row of the run's companies table (and its CSV). Where it was found isn't here: a
+    Prospector's pages never say."""
+
+    id: UUID
+    name: str
+    domain: str | None
+    website: str | None
+    status: str
+    reason: str | None
+    score: int | None
+    summary: str | None
+    city: str | None
+    state: str | None
+    phone: str | None
+    linkedin_url: str | None
+    instagram_url: str | None
+    facebook_url: str | None
+    twitter_url: str | None
+    people: int
+    verified_at: datetime | None
+    found_at: datetime
 
 
 class QuickstartLeadOut(ApiModel):

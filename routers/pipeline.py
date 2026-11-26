@@ -159,7 +159,7 @@ async def page_companies(
     return CompaniesPageOut(
         items=[PipelineCompanyRowOut.model_validate(c).model_copy(update={"people_count": people.get(c.id, 0)}) for c in rows],
         total=total, limit=limit, offset=offset, counts={"all": sum(counts.values()), **counts},
-        sources=await companies.sources(workspace_id, f),
+        sources=await companies.sources(workspace_id, f), icp_counts=await companies.icp_counts(workspace_id, f),
     )  # fmt: skip
 
 

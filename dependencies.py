@@ -221,7 +221,7 @@ PROSPECTOR_PAGES = {
     ("POST", "/smart-lists/move"),
     ("GET", "/pipeline/companies/page"), ("GET", "/pipeline/companies/matching"), ("GET", "/pipeline/companies/{company_id}"),
     ("GET", "/pipeline/companies/{company_id}/content"), ("POST", "/pipeline/companies/decide"),
-    ("GET", "/quickstart/runs/{run_id}/people"),
+    ("GET", "/quickstart/runs/{run_id}/people"), ("GET", "/quickstart/runs/{run_id}/companies"),
     ("GET", "/stakeholders/page"), ("GET", "/stakeholders/matching"), ("GET", "/stakeholders/{stakeholder_id}"),
     ("GET", "/posts"),
     # Their own saved filters (a workspace-wide one is only Management's to save or delete: routers/saved_views.py).
@@ -235,7 +235,7 @@ PROSPECTOR_STEPS = {
     "/pipeline/find", "/pipeline/find-linkedin", "/pipeline/web-search", "/pipeline/research", "/pipeline/stakeholders",
     "/stakeholders/add-as-leads", "/posts/fetch", "/pipeline/people-web", "/pipeline/briefs",
 }  # fmt: skip
-PROSPECTORS_ONLY = "Your account can only use Quick Start's LinkedIn search and the companies and people you find with it."
+PROSPECTORS_ONLY = "Your account can only use Quick Start and the companies and people you find with it."
 
 
 async def limit_prospectors(request: Request, user: CurrentUser = Depends(get_current_user)) -> None:

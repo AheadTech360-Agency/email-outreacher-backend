@@ -259,39 +259,53 @@ async def _research(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> b
     _set(run, "research", state="running" if left and todo else "done", done=len(done), total=len(companies), note=note)
     if left and todo:
         return True
-    if waiting:
+    # Fewer qualified than the minimum asked for: verify more companies first. Those waiting for approval don't count
+    # (they aren't verified yet), and they don't hold the run up while there are more to verify (2026-11-26: a run
+    # stopped at 52 qualified waiting on the other 48 and never added any).
+    want = run.settings.get("min_verified")
+    if (more := await _top_up(repo, run, qualified)) is not None:
+        _set(run, "research", state="running", done=len(done), total=len(companies) + more,
+             note=f"{note}. Verifying {more} more to reach {want} qualified")  # fmt: skip
+        return True
+    if waiting and not (want and qualified >= want):
         # Like email review: companies under the threshold wait for a person. The run picks up again when they
         # press Continue on its page (resume), and waits again if any are still undecided.
+        if want:
+            note += f". {want - qualified} more needed for the minimum of {want}, and nothing left to verify"
         _set(run, "research", state="waiting", note=note)
         run.status = "waiting"
         run.detail = f"Waiting for you to approve or reject {waiting} {'company' if waiting == 1 else 'companies'}, then press Continue."
         return False
-    if (more := _top_up(run, qualified)) is not None:
-        _set(run, "research", state="running", done=len(done), total=len(companies) + more,
-             note=f"{note}. Verifying {more} more to reach {run.settings['min_verified']} qualified")  # fmt: skip
-        return True
-    short = run.settings.get("min_verified") and qualified < run.settings["min_verified"]
-    if short:
-        _set(run, "research", state="done", note=f"{note}. Every company the search found was verified")
+    if want and qualified >= want and waiting:
+        # The minimum is met: the rest stay under "To approve" on the Companies page, and approving them later and
+        # pressing Continue on a finished run takes them through the remaining steps.
+        _set(run, "research", state="done", note=f"{note}. The minimum of {want} is met: the others wait on the Companies page")
+    elif want and qualified < want:
+        _set(run, "research", state="done", note=f"{note}. Every company that could be verified was, {want - qualified} short of {want}")
     if not qualified:
         return _finish(run, "None of the companies qualified for this ICP, so there's no one to write to.")
     return _next(run, "website" if run.settings.get("source") == "existing" else "people")
 
 
-def _top_up(run: QuickstartRun, qualified: int) -> int | None:
-    """Fewer than the minimum qualified: add more of the search's companies to verify, as many as are still missing
-    (so the run never verifies more than it needs), taken from what the search found and never beyond it.
-    How many were added, or None when the minimum is met or the search has nothing left."""
+async def _top_up(repo: QuickstartRepo, run: QuickstartRun, qualified: int) -> int | None:
+    """Fewer than the minimum qualified: add more companies to verify, as many as are still missing (so the run never
+    verifies more than it needs). The same companies the run's first pick draws from: every Google Maps company of the
+    ICP not verified yet (a Prospector's: only what their own search added), never one already in the run.
+    How many were added, or None when the minimum is met or there is nothing left to add."""
     s = run.settings
     want = s.get("min_verified")
     if s.get("source", "google_maps") != "google_maps" or not want or qualified >= want:
         return None
-    have = {str(i) for i in run.company_ids}
-    left = [i for i in run.progress.get("_pool", []) if i not in have]
-    if not left:
+    have = list(run.company_ids)
+    need = want - qualified
+    if _plain(run):
+        taken = {str(i) for i in have}
+        more = [UUID(i) for i in run.progress.get("_pool", []) if i not in taken][:need]
+    else:
+        more = await repo.new_companies(run.workspace_id, run.icp_id, need, exclude=have)
+    if not more:
         return None
-    more = [UUID(i) for i in left[: want - qualified]]
-    run.company_ids = [*run.company_ids, *more]
+    run.company_ids = [*have, *more]
     return len(more)
 
 

@@ -19,7 +19,7 @@ from lead_intel import LeadIntelRepo
 from models import QuickstartRun
 from routers.emails import NO_OFFER, has_offer
 from schemas import (
-    QuickstartBriefOut, QuickstartCompanyOut, QuickstartDetailOut, QuickstartDraftOut, QuickstartIn, QuickstartLeadOut, QuickstartLimitsOut,
+    QuickstartBriefOut, QuickstartCompanyOut, QuickstartCompanyRowOut, QuickstartDetailOut, QuickstartDraftOut, QuickstartIn, QuickstartLeadOut, QuickstartLimitsOut,
     QuickstartPersonOut, QuickstartRunOut,
     QuickstartStep,
 )  # fmt: skip
@@ -158,8 +158,6 @@ async def start_run(
     if body.source == "google_maps":
         if not settings["search_terms"] or not settings["places"]:
             raise HTTPException(status_code=422, detail="Add at least one search term and one place.")
-        if body.companies > 100:
-            raise HTTPException(status_code=422, detail="From Google Maps, verify up to 100 companies a run.")
     elif body.source == "linkedin":
         if not settings["search_terms"]:
             raise HTTPException(status_code=422, detail="Add at least one search term to look for on LinkedIn.")
@@ -260,6 +258,28 @@ async def run_briefs(
     """The company briefs a LinkedIn run wrote (best score first), with each company's links and latest posts."""
     run = await _run(runs, workspace_id, run_id, user)
     return [QuickstartBriefOut.model_validate(b) for b in await runs.briefs(list(run.company_ids), workspace_id)]
+
+
+@router.get("/runs/{run_id}/companies", response_model=list[QuickstartCompanyRowOut])
+async def run_companies(
+    run_id: UUID,
+    workspace_id: UUID = Depends(require_workspace_id),
+    user: CurrentUser = Depends(get_current_user),
+    runs: QuickstartRepo = Depends(get_quickstart_repo),
+) -> list[QuickstartCompanyRowOut]:
+    """Every company the run took, with its details: the run's companies table and its CSV (best score first)."""
+    run = await _run(runs, workspace_id, run_id, user)
+    rows = await runs.run_company_rows(workspace_id, list(run.company_ids))
+    people = await runs.people_counts([c.id for c in rows])
+    return [
+        QuickstartCompanyRowOut(
+            id=c.id, name=c.name, domain=c.domain, website=c.website_url or (f"https://{c.domain}" if c.domain else None),
+            status=c.status, reason=c.status_reason, score=c.score, summary=(c.score_detail or {}).get("summary"), city=c.city,
+            state=c.state, phone=c.phone, linkedin_url=c.linkedin_url, instagram_url=c.instagram_url, facebook_url=c.facebook_url,
+            twitter_url=c.twitter_url, people=people.get(c.id, 0), verified_at=c.researched_at, found_at=c.created_at,
+        )
+        for c in rows
+    ]  # fmt: skip
 
 
 @router.get("/runs/{run_id}/people", response_model=list[QuickstartPersonOut])

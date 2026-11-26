@@ -1,6 +1,6 @@
 """Reads and writes for our own `outreach.eo_` tables. Lead Intel is read in lead_intel.py, never here."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -1710,6 +1710,13 @@ class CompanyRepo:
         query = select(Company.status, func.count()).where(*self._base(workspace_id, f)).group_by(Company.status)
         return {s: n for s, n in await self.session.execute(query)}
 
+    async def icp_counts(self, workspace_id: UUID, f: "CompanyFilters") -> dict[str, int]:
+        """Companies per ICP, under the archive filter only (what the ICP picker shows beside each name). Companies
+        with no ICP are counted under "none"."""
+        where = self._base(workspace_id, replace(f, icp_id=None))  # every ICP, not only the picked one
+        query = select(Company.icp_id, func.count()).where(*where).group_by(Company.icp_id)
+        return {str(i) if i else "none": n for i, n in await self.session.execute(query)}
+
     async def sources(self, workspace_id: UUID, f: "CompanyFilters") -> list[str]:
         query = select(Company.source).where(*self._base(workspace_id, f)).distinct()
         return sorted(s for s in await self.session.scalars(query) if s and s.strip())
@@ -2662,16 +2669,36 @@ class QuickstartRepo:
                                             Company.score, raiseload=True))  # fmt: skip
         return list(await self.session.scalars(fresh)) if ids else []
 
-    async def new_companies(self, workspace_id: UUID, icp_id: UUID, limit: int) -> list[UUID]:
-        """Google Maps companies for the ICP not researched yet, newest first: what this run will verify."""
+    async def new_companies(self, workspace_id: UUID, icp_id: UUID, limit: int, exclude: list[UUID] | None = None) -> list[UUID]:
+        """Google Maps companies for the ICP not researched yet, newest first: what this run will verify (not the
+        `exclude`d ones: those already in the run)."""
         query = (
             select(Company.id)
             .where(Company.workspace_id == workspace_id, Company.icp_id == icp_id, Company.source == "google_maps",
-                   Company.researched_at.is_(None), Company.status == "found")
+                   Company.researched_at.is_(None), Company.status == "found", Company.id.not_in(exclude or []))
             .order_by(Company.created_at.desc())
             .limit(limit)
         )  # fmt: skip
         return list(await self.session.scalars(query))
+
+    async def run_company_rows(self, workspace_id: UUID, ids: list[UUID]) -> list[Company]:
+        """Every company a run took, with what its table and CSV show (not the research text or the raw listing), best
+        score first."""
+        if not ids:
+            return []
+        query = (
+            select(Company).where(Company.workspace_id == workspace_id, Company.id.in_(ids))
+            .options(*_skip(Company.research, Company.raw, Company.rule_detail))
+            .order_by(Company.score.desc().nulls_last(), Company.created_at.desc(), Company.id)
+            .execution_options(populate_existing=True)
+        )  # fmt: skip
+        return list(await self.session.scalars(query))
+
+    async def people_counts(self, company_ids: list[UUID]) -> dict[UUID, int]:
+        if not company_ids:
+            return {}
+        query = select(Stakeholder.company_id, func.count()).where(Stakeholder.company_id.in_(company_ids)).group_by(Stakeholder.company_id)
+        return {cid: n for cid, n in await self.session.execute(query)}
 
     async def existing_companies(self, workspace_id: UUID, icp_id: UUID, smart_list_id: UUID | None, limit: int) -> list[UUID]:
         """Companies already here for the ICP (imported, say) that aren't rejected and where no one has an email

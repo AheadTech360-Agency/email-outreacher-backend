@@ -94,8 +94,8 @@ class Repo:
     def __init__(self, world: World) -> None:
         self.w = world
 
-    async def new_companies(self, workspace_id, icp_id, limit):
-        return [c.id for c in self.w.companies.values() if c.researched_at is None][:limit]
+    async def new_companies(self, workspace_id, icp_id, limit, exclude=None):
+        return [c.id for c in self.w.companies.values() if c.researched_at is None and c.id not in (exclude or [])][:limit]
 
     async def existing_companies(self, workspace_id, icp_id, smart_list_id, limit):
         return [c.id for c in self.w.companies.values()][:limit]
@@ -443,9 +443,24 @@ def _big_box_first(world) -> None:
     world.companies = dict(sorted(world.companies.items(), key=lambda kv: kv[1].name != "Big Box"))
 
 
-def test_too_few_qualify_so_more_of_the_search_are_verified(world) -> None:
+def _big_box_to_approve(world, monkeypatch) -> None:
+    """Big Box scores under the threshold: it waits for a person instead of qualifying or being rejected."""
+    real_job = world.job
+
+    async def research_to_review(session, run, path, body, label):
+        out = await real_job(session, run, path, body, label)
+        if path == "/pipeline/research":
+            for c in world.companies.values():
+                if c.name == "Big Box":
+                    c.status = "review"
+        return out
+
+    monkeypatch.setattr(quickstart, "_job", research_to_review)
+
+
+def test_too_few_qualify_so_more_are_verified(world) -> None:
     """Minimum verified companies (2026-11-26): 2 to verify, at least 2 qualified. Big Box isn't a fit, so one more
-    of what the search found is verified, and no more than that."""
+    unverified company of the ICP is verified, and no more than that."""
     _big_box_first(world)
     run = new_run(companies=2, min_verified=2)
     run_all(run, world)
@@ -456,7 +471,42 @@ def test_too_few_qualify_so_more_of_the_search_are_verified(world) -> None:
     assert run.detail.startswith("Done: 2 drafts")
 
 
-def test_more_are_never_taken_beyond_what_the_search_found(world, monkeypatch) -> None:
+def test_companies_waiting_for_approval_dont_stop_the_minimum(world, monkeypatch) -> None:
+    """The bug (2026-11-26): 52 qualified and 48 under the approval threshold, minimum 100: the run waited for the 48 and
+    never verified more. Those waiting don't count as verified, so more are verified first; once the minimum is met the
+    ones still waiting don't hold the run up."""
+    _big_box_first(world)
+    _big_box_to_approve(world, monkeypatch)
+    run = new_run(companies=2, min_verified=2)
+    run_all(run, world)
+    assert run.status == "running" and run.step == "done"  # advance() marks it done; it never waited
+    assert [world.companies[i].name for i in run.company_ids] == ["Big Box", "Ink Co", "Tee Shop"]
+    assert run.progress["research"]["state"] == "done"
+    assert "The minimum of 2 is met" in run.progress["research"]["note"] and "1 to approve" in run.progress["research"]["note"]
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_short_of_the_minimum_with_nothing_left_it_waits_for_the_approvals(world, monkeypatch) -> None:
+    """Minimum 3 but only Ink and Tee qualify and Big Box waits: nothing is left to verify, so the run waits for the
+    approval that could get it to 3."""
+    _big_box_to_approve(world, monkeypatch)
+    run = new_run(companies=3, min_verified=3)
+    run_all(run, world)
+    assert run.status == "waiting" and "approve or reject 1 company" in run.detail
+    assert "1 more needed for the minimum of 3" in run.progress["research"]["note"]
+
+
+def test_the_minimum_takes_more_from_every_unverified_company_of_the_icp(world) -> None:
+    """Not only what this search added: a company an earlier search found counts too (as the first pick does)."""
+    _big_box_first(world)
+    older = SimpleNamespace(id=uuid4(), name="Old Find", domain=None, status="found", status_reason=None, score=None, researched_at=None)
+    world.companies[older.id] = older
+    run = new_run(companies=2, min_verified=3)
+    run_all(run, world)
+    assert older.id in run.company_ids and len(run.company_ids) == 4
+
+
+def test_a_prospectors_minimum_never_takes_companies_their_search_didnt_add(world, monkeypatch) -> None:
     _big_box_first(world)
     tee = next(c for c in world.companies.values() if c.name == "Tee Shop")
     real_job = world.job
@@ -468,12 +518,10 @@ def test_more_are_never_taken_beyond_what_the_search_found(world, monkeypatch) -
         return out
 
     monkeypatch.setattr(quickstart, "_job", tee_was_found_before)
-    world.companies.pop(tee.id)  # not new, so not this search's to verify either
-    run = new_run(companies=2, min_verified=2)
+    run = new_run(prospector=True, companies=2, min_verified=2)
     run_all(run, world)
-    assert len(run.company_ids) == 2 and world.calls.count("/pipeline/research") == 1
-    assert "Every company the search found was verified" in run.progress["research"]["note"]
-    assert run.detail.startswith("Done: 1 draft")
+    assert tee.id not in run.company_ids and len(run.company_ids) == 2 and world.calls.count("/pipeline/research") == 1
+    assert "Every company that could be verified was, 1 short of 2" in run.progress["research"]["note"]
 
 
 def test_no_minimum_verifies_only_the_companies_asked_for(world) -> None:
@@ -493,3 +541,4 @@ def test_the_minimum_is_at_most_the_companies_and_only_for_google_maps() -> None
     with pytest.raises(ValidationError, match="can't be more than"):
         QuickstartIn.model_validate(base | {"minVerified": 101})
     assert QuickstartIn.model_validate(base | {"minVerified": 50, "source": "linkedin"}).min_verified is None
+    assert QuickstartIn.model_validate(base | {"companies": 2000, "minVerified": 1500}).companies == 2000
