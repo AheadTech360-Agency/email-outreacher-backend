@@ -1780,6 +1780,9 @@ class QuickstartIn(ApiModel):
     # Google charges per request; each returns up to 20 businesses (plus one lookup per place).
     google_requests: int = Field(default=20, ge=2, le=100)
     companies: int = Field(default=10, ge=1, le=2000)  # how many of those to verify (up to 100 from Google Maps)
+    # Google Maps: when fewer than this many qualify, verify more of what the search found until this many do or none
+    # are left. At most `companies`. None: verify `companies` and stop there.
+    min_verified: int | None = Field(default=None, ge=1, le=2000)
     people_per_company: int = Field(default=2, ge=1, le=10)
     titles: list[str] = Field(default=[], max_length=30)
     find_emails: bool = True
@@ -1789,6 +1792,15 @@ class QuickstartIn(ApiModel):
     posts_per_lead: int = Field(default=5, ge=0, le=20)  # 0: write without their posts
     max_post_age_days: int = Field(default=60, ge=1, le=365)
     spend_limit_usd: float = Field(gt=0, le=500)
+
+    @model_validator(mode="after")
+    def _min_verified_fits(self) -> "QuickstartIn":
+        if self.min_verified is not None:
+            if self.source != "google_maps":
+                self.min_verified = None  # only a Google Maps search has more companies to verify
+            elif self.min_verified > self.companies:
+                raise ValueError("Minimum verified companies can't be more than the companies to verify")
+        return self
 
 
 class PromptTestIn(ApiModel):

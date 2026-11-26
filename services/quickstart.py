@@ -137,9 +137,12 @@ async def _find(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> bool:
     maps = (out or {}).get("googleMaps") or {}
     if not ok or maps.get("error"):
         return _fail(run, "find", detail or maps.get("error"))
+    pool = [str(i) for i in maps.get("companyIds") or []]
+    # What this search added: where more are taken from when too few qualify (min_verified), and never beyond it.
+    run.progress = {**run.progress, "_pool": pool}
     if _plain(run):
         # A Prospector's run verifies only what its own search added, never companies others found.
-        run.company_ids = [UUID(i) for i in maps.get("companyIds") or []][: s["companies"]]
+        run.company_ids = [UUID(i) for i in pool][: s["companies"]]
         note = f"{maps.get('found', 0)} found, {maps.get('added', 0)} new. {len(run.company_ids)} to verify."
     else:
         run.company_ids = await repo.new_companies(run.workspace_id, run.icp_id, s["companies"])
@@ -263,9 +266,33 @@ async def _research(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> b
         run.status = "waiting"
         run.detail = f"Waiting for you to approve or reject {waiting} {'company' if waiting == 1 else 'companies'}, then press Continue."
         return False
+    if (more := _top_up(run, qualified)) is not None:
+        _set(run, "research", state="running", done=len(done), total=len(companies) + more,
+             note=f"{note}. Verifying {more} more to reach {run.settings['min_verified']} qualified")  # fmt: skip
+        return True
+    short = run.settings.get("min_verified") and qualified < run.settings["min_verified"]
+    if short:
+        _set(run, "research", state="done", note=f"{note}. Every company the search found was verified")
     if not qualified:
         return _finish(run, "None of the companies qualified for this ICP, so there's no one to write to.")
     return _next(run, "website" if run.settings.get("source") == "existing" else "people")
+
+
+def _top_up(run: QuickstartRun, qualified: int) -> int | None:
+    """Fewer than the minimum qualified: add more of the search's companies to verify, as many as are still missing
+    (so the run never verifies more than it needs), taken from what the search found and never beyond it.
+    How many were added, or None when the minimum is met or the search has nothing left."""
+    s = run.settings
+    want = s.get("min_verified")
+    if s.get("source", "google_maps") != "google_maps" or not want or qualified >= want:
+        return None
+    have = {str(i) for i in run.company_ids}
+    left = [i for i in run.progress.get("_pool", []) if i not in have]
+    if not left:
+        return None
+    more = [UUID(i) for i in left[: want - qualified]]
+    run.company_ids = [*run.company_ids, *more]
+    return len(more)
 
 
 async def _website(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> bool:

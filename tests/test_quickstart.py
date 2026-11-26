@@ -437,3 +437,59 @@ def test_a_prospectors_google_run_ends_with_the_analysis_they_are_allowed(world,
     assert "/posts/fetch" not in world.calls and run.progress["posts"]["state"] == "skipped"
     assert "/emails/generate" not in world.calls and world.calls[-1] == "/pipeline/briefs"
     assert world.briefs[0]["reads"] == ["website"] and world.briefs[0]["writes"] == ["company"]
+
+
+def _big_box_first(world) -> None:
+    world.companies = dict(sorted(world.companies.items(), key=lambda kv: kv[1].name != "Big Box"))
+
+
+def test_too_few_qualify_so_more_of_the_search_are_verified(world) -> None:
+    """Minimum verified companies (2026-11-26): 2 to verify, at least 2 qualified. Big Box isn't a fit, so one more
+    of what the search found is verified, and no more than that."""
+    _big_box_first(world)
+    run = new_run(companies=2, min_verified=2)
+    run_all(run, world)
+    names = [world.companies[i].name for i in run.company_ids]
+    assert names == ["Big Box", "Ink Co", "Tee Shop"]
+    assert world.calls.count("/pipeline/research") == 2
+    assert run.progress["research"]["note"].startswith("2 qualified, 1 not a fit")
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_more_are_never_taken_beyond_what_the_search_found(world, monkeypatch) -> None:
+    _big_box_first(world)
+    tee = next(c for c in world.companies.values() if c.name == "Tee Shop")
+    real_job = world.job
+
+    async def tee_was_found_before(session, run, path, body, label):
+        out = await real_job(session, run, path, body, label)
+        if path == "/pipeline/find":
+            out[1]["googleMaps"]["companyIds"] = [i for i in out[1]["googleMaps"]["companyIds"] if i != str(tee.id)]
+        return out
+
+    monkeypatch.setattr(quickstart, "_job", tee_was_found_before)
+    world.companies.pop(tee.id)  # not new, so not this search's to verify either
+    run = new_run(companies=2, min_verified=2)
+    run_all(run, world)
+    assert len(run.company_ids) == 2 and world.calls.count("/pipeline/research") == 1
+    assert "Every company the search found was verified" in run.progress["research"]["note"]
+    assert run.detail.startswith("Done: 1 draft")
+
+
+def test_no_minimum_verifies_only_the_companies_asked_for(world) -> None:
+    _big_box_first(world)
+    run = new_run(companies=2)
+    run_all(run, world)
+    assert len(run.company_ids) == 2
+
+
+def test_the_minimum_is_at_most_the_companies_and_only_for_google_maps() -> None:
+    from pydantic import ValidationError
+
+    from schemas import QuickstartIn
+
+    base = {"icpId": str(uuid4()), "companies": 100, "spendLimitUsd": 5}
+    assert QuickstartIn.model_validate(base | {"minVerified": 100}).min_verified == 100
+    with pytest.raises(ValidationError, match="can't be more than"):
+        QuickstartIn.model_validate(base | {"minVerified": 101})
+    assert QuickstartIn.model_validate(base | {"minVerified": 50, "source": "linkedin"}).min_verified is None
