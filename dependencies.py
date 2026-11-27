@@ -232,7 +232,7 @@ PROSPECTOR_PAGES = {
     ("GET", "/sources"),
 }  # fmt: skip
 PROSPECTOR_STEPS = {
-    "/pipeline/find", "/pipeline/find-linkedin", "/pipeline/web-search", "/pipeline/research", "/pipeline/stakeholders",
+    "/pipeline/find", "/pipeline/find-linkedin", "/pipeline/find-web", "/pipeline/web-search", "/pipeline/research", "/pipeline/stakeholders",
     "/stakeholders/add-as-leads", "/posts/fetch", "/pipeline/people-web", "/pipeline/briefs",
 }  # fmt: skip
 PROSPECTORS_ONLY = "Your account can only use Quick Start and the companies and people you find with it."

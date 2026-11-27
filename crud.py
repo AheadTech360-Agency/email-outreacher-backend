@@ -1948,6 +1948,30 @@ class CompanyRepo:
                 known.add(("linkedin", slug))
         return known
 
+    async def known_keys(self, workspace_id: UUID) -> set[tuple[str, str]]:
+        """Every identity key of the workspace's companies (see _identity_keys)."""
+        return await self._identity_keys(workspace_id)
+
+    async def add_web(self, workspace_id: UUID, icp_id: UUID, found: list[Any]) -> tuple[list[UUID], int]:
+        """Add companies found by a web search, to be verified from their websites. Returns (the new ids, duplicates).
+        A duplicate shares its domain with a company already here, from any source."""
+        known = await self._identity_keys(workspace_id)
+        new_ids: list[UUID] = []
+        dupes = 0
+        for c in found:
+            keys = set(identity_keys(domain=c.domain, name=c.name))
+            if known & keys:
+                dupes += 1
+                continue
+            row = Company(workspace_id=workspace_id, icp_id=icp_id, source="web", name=c.name, domain=c.domain,
+                          website_url=f"https://{c.domain}", status="found", raw={"title": c.title})  # fmt: skip
+            self.session.add(row)
+            await self.session.flush()
+            new_ids.append(row.id)
+            known |= keys
+        await self.session.commit()
+        return new_ids, dupes
+
     async def add_linkedin(self, workspace_id: UUID, icp_id: UUID, found: list[Any]) -> tuple[list[UUID], int]:
         """Add companies from LinkedIn's company search, to be checked. Returns (the new ids, duplicates). A duplicate
         shares any identity key with a company already here, from any source, or the same LinkedIn page."""
@@ -2669,12 +2693,13 @@ class QuickstartRepo:
                                             Company.score, raiseload=True))  # fmt: skip
         return list(await self.session.scalars(fresh)) if ids else []
 
-    async def new_companies(self, workspace_id: UUID, icp_id: UUID, limit: int, exclude: list[UUID] | None = None) -> list[UUID]:
-        """Google Maps companies for the ICP not researched yet, newest first: what this run will verify (not the
-        `exclude`d ones: those already in the run)."""
+    async def new_companies(self, workspace_id: UUID, icp_id: UUID, limit: int, exclude: list[UUID] | None = None,
+                            source: str = "google_maps") -> list[UUID]:  # fmt: skip
+        """Companies of this source (Google Maps, or the web) for the ICP not researched yet, newest first: what this
+        run will verify (not the `exclude`d ones: those already in the run)."""
         query = (
             select(Company.id)
-            .where(Company.workspace_id == workspace_id, Company.icp_id == icp_id, Company.source == "google_maps",
+            .where(Company.workspace_id == workspace_id, Company.icp_id == icp_id, Company.source == source,
                    Company.researched_at.is_(None), Company.status == "found", Company.id.not_in(exclude or []))
             .order_by(Company.created_at.desc())
             .limit(limit)

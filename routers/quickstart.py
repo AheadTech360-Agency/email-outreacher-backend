@@ -65,7 +65,7 @@ async def _name(lead_intel: LeadIntelRepo, icp_id: UUID) -> str:
 # What the LinkedIn option can cost at most, per unit (the start form's PRICE, app/quickstart/page.tsx). Brave search is
 # free; a Prospector can't choose Google.
 LINKEDIN_PRICES = {"search": 0.004, "verify": 0.004, "people_lookup": 0.02, "person": 0.003, "person_email": 0.012,
-                   "profile": 0.004, "post": 0.002, "brief": 0.002}  # fmt: skip
+                   "profile": 0.004, "post": 0.002, "brief": 0.002, "verify_site": 0.001}  # fmt: skip
 
 
 def worst_case(body: QuickstartIn, posts_allowed: bool = True) -> float:
@@ -73,6 +73,10 @@ def worst_case(body: QuickstartIn, posts_allowed: bool = True) -> float:
     if body.source == "linkedin":
         return linkedin_worst_case(body, posts_allowed)
     p, n = LINKEDIN_PRICES, body.companies
+    if body.source == "web" or not body.linkedin_people:
+        # Websites only, no Apify: Claude's fit score and the analysis (the searches are free or Google Maps').
+        maps = body.google_requests * 0.035 if body.source == "google_maps" else 0
+        return round(maps + n * (p["verify_site"] + p["brief"]), 4)
     people = n * body.people_per_company
     leads = min(body.leads, people)
     return round(body.google_requests * 0.035 + n * (p["verify"] + p["people_lookup"] + p["brief"])
@@ -158,6 +162,9 @@ async def start_run(
     if body.source == "google_maps":
         if not settings["search_terms"] or not settings["places"]:
             raise HTTPException(status_code=422, detail="Add at least one search term and one place.")
+    elif body.source == "web":
+        if not settings["search_terms"]:
+            raise HTTPException(status_code=422, detail="Add at least one search term.")
     elif body.source == "linkedin":
         if not settings["search_terms"]:
             raise HTTPException(status_code=422, detail="Add at least one search term to look for on LinkedIn.")

@@ -129,12 +129,18 @@ async def _find(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> bool:
         return _next(run, "research")
     if s.get("source") == "linkedin":
         return await _find_on_linkedin(session, run)
-    body = {"icpId": str(run.icp_id), "sources": ["google_maps"], "googleMaps": {
-        "searchTerms": s["search_terms"], "locations": s["places"], "radiusMiles": s["radius_miles"], "maxSearches": s["google_requests"]}}  # fmt: skip
+    web = s.get("source") == "web"
+    if web:
+        path, label = "/pipeline/find-web", "Quick Start: searching the web for companies"
+        body = {"icpId": str(run.icp_id), "searchTerms": s["search_terms"], "places": s["places"], "maxSearches": s["google_requests"]}
+    else:
+        path, label = "/pipeline/find", "Quick Start: finding companies"
+        body = {"icpId": str(run.icp_id), "sources": ["google_maps"], "googleMaps": {
+            "searchTerms": s["search_terms"], "locations": s["places"], "radiusMiles": s["radius_miles"], "maxSearches": s["google_requests"]}}  # fmt: skip
     # A search this run already finished (it failed just after, say) isn't paid for again.
-    done = await _finished_job(session, run, "/pipeline/find")
-    ok, out, detail = (True, done, None) if done is not None else await _job(session, run, "/pipeline/find", body, "Quick Start: finding companies")
-    maps = (out or {}).get("googleMaps") or {}
+    done = await _finished_job(session, run, path)
+    ok, out, detail = (True, done, None) if done is not None else await _job(session, run, path, body, label)
+    maps = (out or {}) if web else ((out or {}).get("googleMaps") or {})
     if not ok or maps.get("error"):
         return _fail(run, "find", detail or maps.get("error"))
     pool = [str(i) for i in maps.get("companyIds") or []]
@@ -145,8 +151,8 @@ async def _find(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> bool:
         run.company_ids = [UUID(i) for i in pool][: s["companies"]]
         note = f"{maps.get('found', 0)} found, {maps.get('added', 0)} new. {len(run.company_ids)} to verify."
     else:
-        run.company_ids = await repo.new_companies(run.workspace_id, run.icp_id, s["companies"])
-        note = f"{maps.get('found', 0)} found on Google Maps, {maps.get('added', 0)} new. {len(run.company_ids)} to verify."
+        run.company_ids = await repo.new_companies(run.workspace_id, run.icp_id, s["companies"], source="web" if web else "google_maps")
+        note = f"{maps.get('found', 0)} found {'on the web' if web else 'on Google Maps'}, {maps.get('added', 0)} new. {len(run.company_ids)} to verify."
     _set(run, "find", state="done", done=len(run.company_ids), total=s["companies"], note=note)
     if not run.company_ids:
         return _finish(run, "No new companies to verify. Try other search terms or places.")
@@ -224,6 +230,14 @@ def _plain(run: QuickstartRun) -> bool:
     return bool(run.settings.get("prospector"))
 
 
+def _no_apify(run: QuickstartRun) -> bool:
+    """A run that uses no Apify at all (2026-11-27): the web option, and a Google Maps run with the LinkedIn switch off.
+    Verifying reads the website only (no Instagram), the only contact is the email a company's website lists, and no
+    posts are read."""
+    s = run.settings
+    return s.get("source") == "web" or (s.get("source", "google_maps") == "google_maps" and s.get("linkedin_people") is False)
+
+
 def _say(run: QuickstartRun, note: str) -> str:
     """A step's note as the run shows it: for a Prospector, without the names of the tools behind it."""
     if not _plain(run):
@@ -244,7 +258,8 @@ async def _research(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> b
     # Only new ones: imported companies count as verified already, and a decided company isn't paid for again.
     todo = [c.id for c in companies if c.researched_at is None and c.status == "found"][:RESEARCH_BATCH]
     if todo:
-        ok, _, detail = await _job(session, run, "/pipeline/research", {"companyIds": [str(i) for i in todo]}, "Quick Start: verifying companies")
+        body = {"companyIds": [str(i) for i in todo], **({"apify": False} if _no_apify(run) else {})}
+        ok, _, detail = await _job(session, run, "/pipeline/research", body, "Quick Start: verifying companies")
         if not ok:
             return _fail(run, "research", detail)
         companies = await repo.companies(list(run.company_ids))
@@ -294,7 +309,7 @@ async def _top_up(repo: QuickstartRepo, run: QuickstartRun, qualified: int) -> i
     How many were added, or None when the minimum is met or there is nothing left to add."""
     s = run.settings
     want = s.get("min_verified")
-    if s.get("source", "google_maps") != "google_maps" or not want or qualified >= want:
+    if s.get("source", "google_maps") not in ("google_maps", "web") or not want or qualified >= want:
         return None
     have = list(run.company_ids)
     need = want - qualified
@@ -302,7 +317,7 @@ async def _top_up(repo: QuickstartRepo, run: QuickstartRun, qualified: int) -> i
         taken = {str(i) for i in have}
         more = [UUID(i) for i in run.progress.get("_pool", []) if i not in taken][:need]
     else:
-        more = await repo.new_companies(run.workspace_id, run.icp_id, need, exclude=have)
+        more = await repo.new_companies(run.workspace_id, run.icp_id, need, exclude=have, source=s.get("source", "google_maps"))
     if not more:
         return None
     run.company_ids = [*have, *more]
@@ -354,6 +369,10 @@ async def _people(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> boo
         lookup = [i for i in qualified if i not in emailed] if s.get("find_people", True) else []
         searched |= {str(i) for i in qualified if i not in lookup}
         run.progress = {**run.progress, "_searched": sorted(searched)}
+    if _no_apify(run):
+        # No LinkedIn and no Apify: the only contact is the email a company's website lists, taken below.
+        searched |= {str(i) for i in qualified}
+        run.progress = {**run.progress, "_searched": sorted(searched)}
     batch = [i for i in qualified if str(i) not in searched][:PEOPLE_BATCH]
     if batch:
         titles = s.get("titles") or await _icp_titles(session, run)
@@ -395,16 +414,22 @@ async def _people(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> boo
     found = [p for p in people if str(p.id) not in had and p.email_status != "website"]
     from_site = sum(1 for p in people if str(p.id) not in had and p.email_status == "website")
     parts = [f"{len(already)} already here"] if already else []
-    parts.append(f"{len(found)} found" + ("" if _plain(run) else " on LinkedIn"))
-    if s["find_emails"] or already:
-        parts.append(f"{sum(1 for p in [*already, *found] if p.email)} with an email")
+    if not _no_apify(run):
+        parts.append(f"{len(found)} found" + ("" if _plain(run) else " on LinkedIn"))
+        if s["find_emails"] or already:
+            parts.append(f"{sum(1 for p in [*already, *found] if p.email)} with an email")
     note = ", ".join(parts)
     if from_site:
-        note += f"; {from_site} compan{'ies' if from_site != 1 else 'y'} reached by the email on {'their' if from_site != 1 else 'its'} website"
+        site = f"{from_site} compan{'ies' if from_site != 1 else 'y'} reached by the email on {'their' if from_site != 1 else 'its'} website"
+        note = f"{note}; {site}" if note else site
+    elif _no_apify(run) and not note:
+        note = "None of the websites lists an email"
     _set(run, "people", state="running" if left else "done", done=len(qualified) - left, total=len(qualified), note=note)
     if left:
         return True
     if not people:
+        if _no_apify(run):
+            return _finish(run, "None of the qualified companies' websites lists an email, so there's no one to write to.")
         return _finish(run, "No one was found at the qualified companies, and none of their websites lists an email." if _plain(run)
                        else "No one was found on LinkedIn at the qualified companies, and none of their websites lists an email.")  # fmt: skip
     return _next(run, "leads")
@@ -462,6 +487,9 @@ async def _leads(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> bool
 
 
 def _after_profiles(run: QuickstartRun) -> bool:
+    if _no_apify(run):
+        _set(run, "posts", state="skipped", note="Posts aren't read: this run uses websites only")
+        return _next(run, _after_posts(run))
     if run.settings["posts_per_lead"] == 0:
         _set(run, "posts", state="skipped", note="Posts per lead is 0")
         return _next(run, _after_posts(run))

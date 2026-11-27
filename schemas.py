@@ -612,7 +612,7 @@ class FollowUpRunOut(ApiModel):
 UserRole = Literal["sales", "management", "admin", "prospector"]
 
 
-SearchKind = Literal["google_maps", "linkedin"]
+SearchKind = Literal["google_maps", "linkedin", "web"]
 PostKind = Literal["linkedin", "instagram"]
 AnalysisRead = Literal["website", "posts", "company_profile", "people_profiles"]
 AnalysisWrite = Literal["company", "people"]
@@ -623,7 +623,7 @@ class ProspectorPermissions(ApiModel):
     what Prospectors could do before these were set (so `{}` changes nothing)."""
 
     # Which searches they may start: Google search (local businesses), LinkedIn search (company profiles), or both.
-    search: list[SearchKind] = Field(default=["linkedin"], min_length=1, max_length=2)
+    search: list[SearchKind] = Field(default=["linkedin"], min_length=1, max_length=3)
     # Whose posts their runs read: none, LinkedIn, Instagram or both.
     posts: list[PostKind] = Field(default=["linkedin", "instagram"], max_length=2)
     # What the analysis reads about each company and its people.
@@ -1046,6 +1046,8 @@ class PipelineCompanyDetailOut(PipelineCompanyOut):
 
 class ResearchIn(ApiModel):
     company_ids: list[UUID] = Field(min_length=1, max_length=10)
+    # False: the website and Claude's score only, no Apify (a Quick Start run that uses websites only).
+    apify: bool = True
     # Research again even if done before; the new verdict replaces one set by hand.
     force: bool = False
 
@@ -1132,6 +1134,26 @@ class LinkedInFindResult(ApiModel):
     duplicates: int
     company_ids: list[UUID]
     cost_usd: float | None = None
+    notes: list[str] = []
+
+
+class WebFindIn(ApiModel):
+    """Find companies with web searches (Brave): each search term in each place, page by page, until the budget."""
+
+    icp_id: UUID
+    search_terms: list[str] = Field(min_length=1, max_length=10)
+    places: list[str] = Field(default=[], max_length=10)
+    max_searches: int = Field(default=20, ge=1, le=100)
+    max_companies: int = Field(default=2000, ge=1, le=2000)
+
+
+class WebFindResult(ApiModel):
+    found: int
+    added: int
+    duplicates: int
+    company_ids: list[UUID] = []
+    searches: int = 0
+    error: str | None = None
     notes: list[str] = []
 
 
@@ -1772,7 +1794,10 @@ class QuickstartIn(ApiModel):
     # one has written to yet, optionally only those in one smart list.
     # google_maps: find on Google Maps; existing: companies already here; linkedin: find on LinkedIn, search the web,
     # verify, find people, read posts, and end with a brief per company.
-    source: Literal["google_maps", "existing", "linkedin"] = "google_maps"
+    source: Literal["google_maps", "existing", "linkedin", "web"] = "google_maps"
+    # google_maps: look up each company's people on LinkedIn (Apify). Off: the only contact is the email on the
+    # company's website, and nothing uses Apify (no LinkedIn, no Instagram, no posts). The web option is always so.
+    linkedin_people: bool = True
     # The LinkedIn option's web searches: Brave (free up to its monthly allowance) or Google through Apify (paid).
     web_search: Literal["brave", "google"] = "brave"
     smart_list_id: UUID | None = None
@@ -1796,12 +1821,16 @@ class QuickstartIn(ApiModel):
     spend_limit_usd: float = Field(gt=0, le=500)
 
     @model_validator(mode="after")
-    def _min_verified_fits(self) -> "QuickstartIn":
+    def _fits(self) -> "QuickstartIn":
         if self.min_verified is not None:
-            if self.source != "google_maps":
-                self.min_verified = None  # only a Google Maps search has more companies to verify
+            if self.source not in ("google_maps", "web"):
+                self.min_verified = None  # only a search has more companies to verify
             elif self.min_verified > self.companies:
                 raise ValueError("Minimum verified companies can't be more than the companies to verify")
+        if self.source != "google_maps":
+            self.linkedin_people = True  # only a Google Maps run has the switch
+        if self.source == "web" or not self.linkedin_people:
+            self.posts_per_lead = 0  # websites only: no posts are read
         return self
 
 

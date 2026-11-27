@@ -29,6 +29,7 @@ class World:
         self.contacted: set = set()  # people already emailed
         self.write_ages: list[int] = []  # the post age limit each write was sent
         self.briefs: list[dict] = []  # what each analysis was sent
+        self.research_bodies: list[dict] = []  # what each verify call was sent
         for name in ("Ink Co", "Tee Shop", "Big Box"):
             c = SimpleNamespace(id=uuid4(), name=name, domain=None, status="found", status_reason=None, score=None, researched_at=None)
             self.companies[c.id] = c
@@ -38,7 +39,11 @@ class World:
         run.job_ids = [*run.job_ids, uuid4()]
         if path == "/pipeline/find":
             return True, {"googleMaps": {"found": 20, "added": 3, "error": None, "companyIds": [str(c) for c in self.companies]}}, None
+        if path == "/pipeline/find-web":
+            return True, {"found": 20, "added": 3, "duplicates": 17, "searches": 4, "error": None, "notes": [],
+                          "companyIds": [str(c) for c in self.companies]}, None  # fmt: skip
         if path == "/pipeline/research":
+            self.research_bodies.append(body)
             for cid in body["companyIds"]:
                 c = next(c for c in self.companies.values() if str(c.id) == cid)
                 c.researched_at, c.status = "now", ("not_fit" if c.name == "Big Box" else "qualified")
@@ -94,7 +99,7 @@ class Repo:
     def __init__(self, world: World) -> None:
         self.w = world
 
-    async def new_companies(self, workspace_id, icp_id, limit, exclude=None):
+    async def new_companies(self, workspace_id, icp_id, limit, exclude=None, source="google_maps"):
         return [c.id for c in self.w.companies.values() if c.researched_at is None and c.id not in (exclude or [])][:limit]
 
     async def existing_companies(self, workspace_id, icp_id, smart_list_id, limit):
@@ -542,3 +547,71 @@ def test_the_minimum_is_at_most_the_companies_and_only_for_google_maps() -> None
         QuickstartIn.model_validate(base | {"minVerified": 101})
     assert QuickstartIn.model_validate(base | {"minVerified": 50, "source": "linkedin"}).min_verified is None
     assert QuickstartIn.model_validate(base | {"companies": 2000, "minVerified": 1500}).companies == 2000
+
+
+def _sites_list_an_email(world) -> None:
+    for c in world.companies.values():
+        c.research = {"contacts": {"email": f"orders@{c.name.split()[0].lower()}.com"}}
+
+
+def test_with_the_linkedin_switch_off_the_only_contact_is_the_email_on_the_website(world) -> None:
+    """2026-11-27: a Google Maps run with the LinkedIn switch off uses no Apify at all: verifying skips Instagram,
+    nobody is looked up on LinkedIn, no posts are read, and the contact is the email the website lists."""
+    _sites_list_an_email(world)
+    run = new_run(linkedin_people=False, posts_per_lead=0)
+    run_all(run, world)
+    assert "/pipeline/stakeholders" not in world.calls and "/posts/fetch" not in world.calls and "/pipeline/people-web" not in world.calls
+    assert world.research_bodies and all(b["apify"] is False for b in world.research_bodies)
+    assert run.progress["people"]["note"] == "2 companies reached by the email on their website"
+    assert run.progress["posts"]["state"] == "skipped" and "websites only" in run.progress["posts"]["note"]
+    assert run.progress["leads"]["note"] == "2 leads: 2 valid emails, 0 risky"
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_even_if_posts_were_asked_for_the_switch_off_reads_none(world) -> None:
+    _sites_list_an_email(world)
+    run = new_run(linkedin_people=False, posts_per_lead=5)
+    run_all(run, world)
+    assert "/posts/fetch" not in world.calls
+
+
+def test_with_the_switch_on_nothing_changes(world) -> None:
+    run = new_run(linkedin_people=True)
+    run_all(run, world)
+    assert "/pipeline/stakeholders" in world.calls and "/posts/fetch" in world.calls
+    assert all("apify" not in b for b in world.research_bodies)
+
+
+def test_no_website_email_and_no_linkedin_means_no_leads(world) -> None:
+    run = new_run(linkedin_people=False, posts_per_lead=0)
+    run_all(run, world)
+    assert run.detail == "None of the qualified companies' websites lists an email, so there's no one to write to."
+    assert "/emails/generate" not in world.calls
+
+
+def test_the_web_option_finds_companies_with_searches_and_uses_no_apify(world) -> None:
+    _sites_list_an_email(world)
+    run = new_run(source="web", posts_per_lead=0, places=[])
+    run_all(run, world)
+    assert world.calls[0] == "/pipeline/find-web"
+    assert "/pipeline/find" not in world.calls and "/pipeline/stakeholders" not in world.calls and "/posts/fetch" not in world.calls
+    assert world.research_bodies and all(b["apify"] is False for b in world.research_bodies)
+    assert run.progress["find"]["note"].startswith("20 found on the web, 3 new")
+    assert run.progress["people"]["note"] == "2 companies reached by the email on their website"
+    assert quickstart.steps_for(run.settings) == ["find", "research", "people", "leads", "posts", "write"]
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_a_web_run_tops_up_to_the_minimum_from_its_own_source(world) -> None:
+    _sites_list_an_email(world)
+    _big_box_first(world)
+    run = new_run(source="web", posts_per_lead=0, companies=2, min_verified=2)
+    run_all(run, world)
+    assert [world.companies[i].name for i in run.company_ids] == ["Big Box", "Ink Co", "Tee Shop"]
+
+
+def test_a_prospectors_web_run_ends_with_the_analysis(world) -> None:
+    _sites_list_an_email(world)
+    run = new_run(source="web", prospector=True, posts_per_lead=0, analysis_reads=["website"], analysis_writes=["company"])
+    run_all(run, world)
+    assert world.calls[-1] == "/pipeline/briefs" and "/emails/generate" not in world.calls
