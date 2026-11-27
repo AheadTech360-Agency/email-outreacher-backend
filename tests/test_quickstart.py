@@ -615,3 +615,43 @@ def test_a_prospectors_web_run_ends_with_the_analysis(world) -> None:
     run = new_run(source="web", prospector=True, posts_per_lead=0, analysis_reads=["website"], analysis_writes=["company"])
     run_all(run, world)
     assert world.calls[-1] == "/pipeline/briefs" and "/emails/generate" not in world.calls
+
+
+def test_a_rejected_claude_key_fails_the_write_step_instead_of_finishing_done(world, monkeypatch) -> None:
+    """2026-11-27: Claude rejected the key, all 20 emails failed, and the run finished "Done: 0 drafts". It now stops at
+    Write emails as failed, so Resume tries the same people again once the key is fixed."""
+    real_job = world.job
+    broken = {"on": True}
+
+    async def key_rejected(session, run, path, body, label):
+        if path == "/emails/generate" and broken["on"]:
+            run.job_ids = [*run.job_ids, uuid4()]
+            return True, {"results": [{"status": "failed", "reason": "Claude rejected the API key. Check ANTHROPIC_API_KEY."} for _ in body["leadIds"]]}, None
+        return await real_job(session, run, path, body, label)
+
+    monkeypatch.setattr(quickstart, "_job", key_rejected)
+    run = new_run()
+    run_all(run, world)
+    assert run.status == "failed" and run.step == "write" and not world.emails
+    assert run.detail == "Write emails failed: Claude rejected the API key. Check ANTHROPIC_API_KEY."
+    assert "_written" not in run.progress  # nobody is marked as tried: the same people are written again
+    # The key is fixed and the run is resumed (what routers/quickstart.resume_run does to a failed run).
+    broken["on"] = False
+    run.status, run.detail = "running", None
+    run_all(run, world)
+    assert len(world.emails) == 2 and run.detail.startswith("Done: 2 drafts")
+
+
+def test_a_person_with_a_problem_of_their_own_does_not_fail_the_run(world, monkeypatch) -> None:
+    real_job = world.job
+
+    async def no_hooks(session, run, path, body, label):
+        if path == "/emails/generate":
+            run.job_ids = [*run.job_ids, uuid4()]
+            return True, {"results": [{"status": "failed", "reason": "No posts to write from."} for _ in body["leadIds"]]}, None
+        return await real_job(session, run, path, body, label)
+
+    monkeypatch.setattr(quickstart, "_job", no_hooks)
+    run = new_run()
+    run_all(run, world)
+    assert run.status == "running" and run.detail.startswith("Done: 0 drafts") and "No posts to write from." in run.progress["write"]["note"]

@@ -56,6 +56,8 @@ LINKEDIN_STEPS = ["find", "google", "research", "people", "leads", "posts", "ana
 WEB_BATCH, BRIEF_BATCH = 10, 10
 EXISTING_ONLY = ("website", "profiles")
 WEBSITE_BATCH = 25
+# What an email's failure says when the Claude account is the problem (services/claude.error_message).
+CLAUDE_TROUBLE = ("Claude rejected the API key", "The Anthropic account is out of credits", "Claude is rate-limiting", "Couldn't reach Claude")
 VERIFIED = ("verified", "valid")  # Apollo's word, and the LinkedIn finder's
 
 
@@ -601,7 +603,13 @@ async def _write(session: Any, repo: QuickstartRepo, run: QuickstartRun) -> bool
                                    {"leadIds": [str(i) for i in todo], "maxPostAgeDays": run.settings.get("max_post_age_days")}, "Quick Start: writing emails")
         if not ok:
             return _fail(run, "write", detail)
-        reasons += [r["reason"] for r in (out or {}).get("results", []) if r.get("status") != "drafted" and r.get("reason")]
+        results = (out or {}).get("results", [])
+        # The Claude account is what failed (its key was rejected, no credits, rate limit), not these people: the run
+        # stops here instead of finishing "Done" with no emails (2026-11-27), and Resume tries them again.
+        systemic = [r["reason"] for r in results if str(r.get("reason") or "").startswith(CLAUDE_TROUBLE)]
+        if systemic and not any(r.get("status") == "drafted" for r in results):
+            return _fail(run, "write", systemic[0])
+        reasons += [r["reason"] for r in results if r.get("status") != "drafted" and r.get("reason")]
         run.progress = {**run.progress, "_written": sorted(tried | {str(i) for i in todo}), "_skipped": sorted(set(reasons))[:5]}
         drafted = {e.lead_id for e in await repo.first_emails(list(run.lead_ids))}
     left = [lead.id for lead in leads if lead.id not in drafted and str(lead.id) not in set(run.progress.get("_written", []))]
