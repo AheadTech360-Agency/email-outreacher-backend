@@ -35,15 +35,15 @@ From a shell with the production `DATABASE_URL` (a Railway shell on the API serv
 ```bash
 alembic current            # where production is now
 alembic upgrade head --sql # preview the SQL, without changing anything
-alembic upgrade head       # apply: up to 0053 (sending rules → security and team)
+alembic upgrade head       # apply: up to 0054 (sending rules → security and team)
 ```
 
-- **Success**: `alembic current` shows `0053 (head)`.
+- **Success**: `alembic current` shows `0054 (head)`.
 - **If it fails**: nothing after the failing revision was applied. Read the error, fix the cause (often a permission),
   and run `upgrade head` again. To go back one step: `alembic downgrade -1`.
-  - 0050–0053 only add indexes, one column and new tables.
-  - Downgrading 0053 drops webhook endpoints, deliveries and API keys.
-  - Downgrading 0052 drops the "keep warming while sending" switch.
+  - 0051–0054 only add indexes, one column and new tables.
+  - Downgrading 0054 drops webhook endpoints, deliveries and API keys.
+  - Downgrading 0053 drops the "keep warming while sending" switch.
 
 ## 3. Environment variables
 

@@ -2,8 +2,8 @@
 its tag, read, archived and handled state, what people send from the inbox (answers and forwards), and "Master Inbox"
 as a do-not-contact source.
 
-Revision ID: 0048
-Revises: 0047
+Revision ID: 0049
+Revises: 0048
 Create Date: 2026-11-26 12:00:00.000000
 
 Only our eo_ tables. Existing answers keep only their snippet (body stays NULL: "full text wasn't kept"). Existing
@@ -17,8 +17,8 @@ from alembic import op
 
 from models import OUTREACH_SCHEMA, TABLE_SCHEMA
 
-revision = "0048"
-down_revision = "0047"
+revision = "0049"
+down_revision = "0048"
 branch_labels = None
 depends_on = None
 
@@ -36,7 +36,7 @@ def _fk(table: str) -> str:
 
 def _replace_check(table: str, column: str, expression: str) -> None:
     """Drop every check constraint on `table` that checks `column`, then add `expression` as `<table>_<column>_check`
-    (as 0046: constraint names differ between databases)."""
+    (as 0047: constraint names differ between databases)."""
     bind = op.get_bind()
     names = bind.execute(sa.text(
         "select conname from pg_constraint where conrelid = cast(:t as regclass) and contype = 'c' "
@@ -48,7 +48,7 @@ def _replace_check(table: str, column: str, expression: str) -> None:
 
 
 def upgrade() -> None:
-    # The full text of each answer (data-model: eo_inbound_events). NULL body: not kept (recorded before 0048).
+    # The full text of each answer (data-model: eo_inbound_events). NULL body: not kept (recorded before 0049).
     op.add_column("eo_inbound_events", sa.Column("body", sa.Text(), nullable=True), schema=T)
     op.add_column("eo_inbound_events", sa.Column("quoted", sa.Text(), nullable=True), schema=T)
     op.add_column("eo_inbound_events", sa.Column("has_attachments", sa.Boolean(), server_default=sa.false(), nullable=False), schema=T)

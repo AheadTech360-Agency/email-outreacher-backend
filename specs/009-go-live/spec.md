@@ -10,7 +10,7 @@
 Phases 0–7 built and tested the sending dashboard end to end on a local harness. Nothing has run against real mailboxes or the production database yet:
 
 - The live switches (`OWN_SENDING_LIVE`, `OWN_WARMUP_LIVE`) are off by default.
-- The production database hasn't had migrations 0036–0053.
+- The production database hasn't had migrations 0036–0054.
 - Several new settings (webhooks, sessions, API keys) need production values or grants.
 
 A mistake at go-live costs real reputation: the wrong mailbox, sending in a burst, or emailing a do-not-contact address. So go-live needs two things:
@@ -77,7 +77,7 @@ Each step says exactly what to do, what success looks like, and what to do if it
 **Acceptance Scenarios**:
 
 1. **Given** the runbook, **When** a reader looks for how to stop all sending at once, **Then** it's one clearly marked step: set `OWN_SENDING_LIVE=false` and redeploy the worker, or press "Pause sending" in Settings.
-2. **Given** a failing migration, **When** the reader follows the rollback step, **Then** it says which revision to downgrade to and what data that drops (none for 0050–0053 except the new tables).
+2. **Given** a failing migration, **When** the reader follows the rollback step, **Then** it says which revision to downgrade to and what data that drops (none for 0051–0054 except the new tables).
 
 ## Requirements *(mandatory)*
 

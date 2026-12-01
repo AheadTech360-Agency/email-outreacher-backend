@@ -1,8 +1,8 @@
 """Mailbox panel (specs/006-mailbox-panel): one index for a mailbox's sends and failures over a time range. Nothing
 else: the panel only reads what Phases 0–4 and warm-up record.
 
-Revision ID: 0051
-Revises: 0050
+Revision ID: 0052
+Revises: 0051
 Create Date: 2026-11-30 12:00:00.000000
 
 Only our eo_ tables. The schema is the one this database uses (models.TABLE_SCHEMA).
@@ -12,8 +12,8 @@ from alembic import op
 
 from models import TABLE_SCHEMA
 
-revision = "0051"
-down_revision = "0050"
+revision = "0052"
+down_revision = "0051"
 branch_labels = None
 depends_on = None
 

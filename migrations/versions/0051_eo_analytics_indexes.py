@@ -1,8 +1,8 @@
 """Sending analytics (specs/005-sending-analytics): three indexes for the counts the analytics views make by workspace
 and time. Nothing else: analytics only reads what Phases 1–3 record.
 
-Revision ID: 0050
-Revises: 0049
+Revision ID: 0051
+Revises: 0050
 Create Date: 2026-11-29 12:00:00.000000
 
 Only our eo_ tables. The schema is the one this database uses (models.TABLE_SCHEMA).
@@ -12,8 +12,8 @@ from alembic import op
 
 from models import TABLE_SCHEMA
 
-revision = "0050"
-down_revision = "0049"
+revision = "0051"
+down_revision = "0050"
 branch_labels = None
 depends_on = None
 

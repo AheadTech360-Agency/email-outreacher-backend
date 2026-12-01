@@ -1,8 +1,8 @@
 """Warm while sending (specs/007-warm-while-sending): a sending mailbox can keep warming while it sends. One switch per
 mailbox, off for every existing and new mailbox.
 
-Revision ID: 0052
-Revises: 0051
+Revision ID: 0053
+Revises: 0052
 Create Date: 2026-11-30 20:00:00.000000
 
 Only our eo_ tables. The schema is the one this database uses (models.TABLE_SCHEMA).
@@ -13,8 +13,8 @@ from alembic import op
 
 from models import TABLE_SCHEMA
 
-revision = "0052"
-down_revision = "0051"
+revision = "0053"
+down_revision = "0052"
 branch_labels = None
 depends_on = None
 

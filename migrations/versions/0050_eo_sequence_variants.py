@@ -2,8 +2,8 @@
 step splits leads across them, subsequences (a trigger and a few emails in the same thread) and each lead's run through
 one, and on each step run which variant or subsequence email it was.
 
-Revision ID: 0049
-Revises: 0048
+Revision ID: 0050
+Revises: 0049
 Create Date: 2026-11-27 12:00:00.000000
 
 Only our eo_ tables. No backfill: existing steps have no variant rows (they send their own text, exactly as before),
@@ -18,13 +18,13 @@ from alembic import op
 
 from models import OUTREACH_SCHEMA, TABLE_SCHEMA
 
-revision = "0049"
-down_revision = "0048"
+revision = "0050"
+down_revision = "0049"
 branch_labels = None
 depends_on = None
 
 T = TABLE_SCHEMA
-log = logging.getLogger("alembic.0049")
+log = logging.getLogger("alembic.0050")
 
 
 def _q(table: str) -> str:

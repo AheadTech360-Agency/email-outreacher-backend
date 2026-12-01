@@ -1,19 +1,15 @@
-"""specs/008-security-team T001: migration 0053 adds the webhook and API key tables; both ways keep data."""
+"""specs/007-warm-while-sending T001: migration 0053 adds eo_sender_accounts.warm_while_sending, off for every
+mailbox; both ways keep data."""
 
 import pytest
 
 from conftest import execute, query
 from harness import db
 
-TABLES = {"eo_webhook_endpoints", "eo_webhook_deliveries", "eo_api_keys"}
 
-
-def _tables() -> set[str]:
-    return {r["t"] for r in query("select table_name as t from information_schema.tables where table_schema = 'outreach'")}
-
-
-def test_the_tables_exist(fresh) -> None:
-    assert TABLES <= _tables()
+def _has_column() -> bool:
+    return bool(query("select 1 as x from information_schema.columns where table_schema = 'outreach' "
+                      "and table_name = 'eo_sender_accounts' and column_name = 'warm_while_sending'"))  # fmt: skip
 
 
 @pytest.fixture
@@ -25,10 +21,10 @@ def at_0052(fresh):
         db.migrate()
 
 
-def test_both_ways_keep_data(at_0052) -> None:
-    assert not (TABLES & _tables())
-    execute("insert into outreach.eo_sequences (workspace_id, name, status, channel, schedule) "
-            "values (cast(:ws as uuid), 'Mig 0053', 'draft', 'email', '{}'::jsonb)", ws=at_0052["workspace_id"])  # fmt: skip
+def test_existing_mailboxes_are_off_after_the_upgrade(at_0052) -> None:
+    assert not _has_column()
+    execute("insert into outreach.eo_sender_accounts (workspace_id, from_email, smtp_host, smtp_port, smtp_security, smtp_username, status) "
+            "values (cast(:ws as uuid), 'send1@coldbrew.test', '127.0.0.1', 1, 'ssl', 'x', 'ok')", ws=at_0052["workspace_id"])  # fmt: skip
     db.migrate()
-    assert TABLES <= _tables()
-    assert query("select count(*) as n from outreach.eo_sequences where name = 'Mig 0053'")[0]["n"] == 1
+    assert _has_column()
+    assert query("select warm_while_sending as w from outreach.eo_sender_accounts where from_email = 'send1@coldbrew.test'")[0]["w"] is False

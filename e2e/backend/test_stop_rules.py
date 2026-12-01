@@ -128,7 +128,7 @@ def test_each_campaign_follows_its_own_company_setting(api, clock, b_company, cy
 
 def test_a_campaign_made_before_the_rules_keeps_todays_behaviour(api, clock, fresh) -> None:
     add_sender(api, SENDER)
-    # The way code before migration 0046 made a campaign: none of the new columns given.
+    # The way code before migration 0047 made a campaign: none of the new columns given.
     execute("insert into outreach.eo_sequences (workspace_id, name, status, channel, schedule) values (cast(:ws as uuid), "
             "'Old campaign', 'active', 'email', cast(:s as jsonb))",
             ws=fresh["workspace_id"], s='{"timezone": "UTC", "start": "00:00", "end": "23:59", "days": [1,2,3,4,5,6,7]}')  # fmt: skip

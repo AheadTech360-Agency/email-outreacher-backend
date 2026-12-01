@@ -1,8 +1,8 @@
 """Security and team (specs/008-security-team): outbound webhook endpoints and their deliveries, and read-only
 workspace API keys. Sessions and the team use existing records (Supabase Auth's sessions, eo_users).
 
-Revision ID: 0053
-Revises: 0052
+Revision ID: 0054
+Revises: 0053
 Create Date: 2026-12-01 09:00:00.000000
 
 Only our eo_ tables. The schema is the one this database uses (models.TABLE_SCHEMA).
@@ -14,8 +14,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from models import OUTREACH_SCHEMA, TABLE_SCHEMA
 
-revision = "0053"
-down_revision = "0052"
+revision = "0054"
+down_revision = "0053"
 branch_labels = None
 depends_on = None
 

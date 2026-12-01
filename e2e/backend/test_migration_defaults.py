@@ -1,16 +1,16 @@
-"""specs/002-sending-rules T009 (FR-004, FR-017, FR-024, FR-026, FR-032): after migration 0046, a campaign row written the
+"""specs/002-sending-rules T009 (FR-004, FR-017, FR-024, FR-026, FR-032): after migration 0047, a campaign row written the
 way code before it did (none of the new columns given) reads back as today's behaviour."""
 
 from conftest import execute, query
 
 
-def test_a_campaign_made_before_0046_keeps_todays_rules(fresh) -> None:
+def test_a_campaign_made_before_0047_keeps_todays_rules(fresh) -> None:
     execute(
         "insert into outreach.eo_sequences (workspace_id, name, status, channel, schedule) values "
-        "(cast(:ws as uuid), 'Made before 0046', 'draft', 'email', cast(:sched as jsonb))",
+        "(cast(:ws as uuid), 'Made before 0047', 'draft', 'email', cast(:sched as jsonb))",
         ws=fresh["workspace_id"], sched='{"timezone": "UTC", "start": "09:00", "end": "17:00", "days": [1, 2, 3, 4, 5]}',
     )  # fmt: skip
-    row = query("select * from outreach.eo_sequences where name = 'Made before 0046'")[0]
+    row = query("select * from outreach.eo_sequences where name = 'Made before 0047'")[0]
     assert (row["stop_on_reply"], row["stop_on_bounce"], row["stop_on_unsubscribe"]) == (True, True, True)
     assert row["stop_company"] is False
     assert row["send_priority"] == "followups"

@@ -1,9 +1,9 @@
 """Stop rules per campaign (specs/002-sending-rules US1): a reply, bounce or unsubscribe stops a lead's enrollment only
 where that enrollment's own campaign says it should (eo_sequences.stop_on_reply / stop_on_bounce / stop_on_unsubscribe,
-migration 0046). Every campaign made before 0046 has all three on, so it behaves exactly as with 0036's trigger.
+migration 0047). Every campaign made before 0047 has all three on, so it behaves exactly as with 0036's trigger.
 
-Revision ID: 0047
-Revises: 0046
+Revision ID: 0048
+Revises: 0047
 Create Date: 2026-11-25 23:45:00.000000
 
 Still in the same transaction that records the event, so nothing more can be scheduled for a stopped lead whatever the
@@ -15,8 +15,8 @@ from alembic import op
 
 from models import OUTREACH_SCHEMA
 
-revision = "0047"
-down_revision = "0046"
+revision = "0048"
+down_revision = "0047"
 branch_labels = None
 depends_on = None
 

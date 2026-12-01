@@ -55,7 +55,7 @@ class ScheduleIn(ApiModel):
 
 class RulesIn(ApiModel):
     """A campaign's rules (specs/002-sending-rules contracts/api.md). These defaults are a new campaign's; a campaign
-    made before them keeps its own (migration 0046's server defaults: today's behaviour)."""
+    made before them keeps its own (migration 0047's server defaults: today's behaviour)."""
 
     stop_on_reply: bool = True
     stop_on_bounce: bool = True

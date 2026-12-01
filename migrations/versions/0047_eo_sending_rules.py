@@ -2,13 +2,13 @@
 delay, unsubscribe link, recipient name and mailbox selection; mailbox tags; the bounce list; and the do-not-contact
 list's "Unsubscribed" reason with where each entry came from.
 
-Revision ID: 0046
-Revises: 0045
+Revision ID: 0047
+Revises: 0046
 Create Date: 2026-11-25 23:30:00.000000
 
 Only our eo_ tables. Every new campaign column has a server default that keeps existing campaigns exactly as they
 behave today (stop on everything, no company stop, no unsubscribe link in the body, every connected mailbox); the API
-uses different defaults for campaigns created from now on. The stop trigger itself changes in 0047.
+uses different defaults for campaigns created from now on. The stop trigger itself changes in 0048.
 
 Check constraints are found by what they check, not by name, because their names differ between the shared database
 and Coldbrew's own (which was built from a copy). The schema is the one this database uses (models.TABLE_SCHEMA).
@@ -20,8 +20,8 @@ from sqlalchemy.dialects.postgresql import ARRAY, UUID
 
 from models import OUTREACH_SCHEMA, TABLE_SCHEMA
 
-revision = "0046"
-down_revision = "0045"
+revision = "0047"
+down_revision = "0046"
 branch_labels = None
 depends_on = None
 
