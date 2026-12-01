@@ -20,6 +20,7 @@ import email.policy
 import imaplib
 import logging
 import random
+import re
 import smtplib
 import ssl
 from dataclasses import dataclass, field
@@ -27,17 +28,22 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Awaitable, Callable
 from uuid import UUID
 
-from sqlalchemy import func, select, update
+from sqlalchemy import ARRAY, Text, and_, bindparam, case, false, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from crud import ExclusionRepo, exclusion_note, person_keys
+from crud import BounceRepo, ExclusionRepo, exclusion_note
+from services import webhooks_out
+
+# The reader's inbound types that a workspace's webhooks can ask for (specs/008-security-team).
+WEBHOOK_EVENTS = {"reply": "reply", "bounce": "bounce", "unsubscribe": "unsubscribe", "auto_reply": "out_of_office"}
 from models import (
-    Email, Enrollment, InboundEvent, Lead, Persona, QueuedAddress, SenderAccount, SenderUsage, Sequence, SequenceStep, StepRun,
+    Email, Enrollment, InboundEvent, Lead, Persona, QueuedAddress, SenderAccount, SenderUsage, Sequence, SequenceStep, StepRun, StepVariant,
 )  # fmt: skip
 from services import mail_check, notify
+from services.own_rules import address_keys
 from services.own_settings import DEFAULTS as SETTINGS_DEFAULTS, load_all as load_settings
-from services.own_mail import MissingValue, Outgoing, build_message, classify, in_window, next_send_time, render, reply_subject
+from services.own_mail import MissingValue, Outgoing, build_message, classify, full_text, in_window, next_send_time, render, reply_subject
 from services.vault import Vault
 
 log = logging.getLogger("coldbrew.own_sending")
@@ -99,10 +105,22 @@ def needs_first_email(steps: list[SequenceStep]) -> bool:
     return any("email1" in (s.subject + s.body) for s in steps)
 
 
-async def pick_sender(session: AsyncSession, workspace_id: UUID) -> SenderAccount | None:
-    """The connected sending mailbox (never a warming one) with the most room: fewest active leads for its daily limit."""
-    senders = list(await session.scalars(select(SenderAccount).where(SenderAccount.workspace_id == workspace_id, SenderAccount.status == "ok",
-                                                                       SenderAccount.pool == "sending")))  # fmt: skip
+async def campaign_mailboxes(session: AsyncSession, sequence: Sequence) -> list[SenderAccount]:
+    """The connected sending mailboxes a campaign sends from: those with any of its tags, plus those it picked one by
+    one; with neither, every connected sending mailbox in the workspace (specs/002-sending-rules FR-026)."""
+    query = select(SenderAccount).where(SenderAccount.workspace_id == sequence.workspace_id, SenderAccount.status == "ok",
+                                        SenderAccount.pool == "sending")  # fmt: skip
+    tags, ids = list(sequence.sender_tags or []), list(sequence.sender_ids or [])
+    if tags or ids:
+        any_tag = SenderAccount.tags.op("&&")(bindparam("campaign_tags", tags, type_=ARRAY(Text)))  # Postgres: arrays overlap
+        query = query.where(or_(any_tag if tags else false(), SenderAccount.id.in_(ids) if ids else false()))
+    return list(await session.scalars(query.order_by(SenderAccount.created_at)))
+
+
+async def pick_sender(session: AsyncSession, sequence: Sequence) -> SenderAccount | None:
+    """The campaign's connected sending mailbox (never a warming one) with the most room: fewest active leads for its
+    daily limit. Only the campaign's own mailboxes when it chose some (specs/002-sending-rules FR-027)."""
+    senders = await campaign_mailboxes(session, sequence)
     if not senders:
         return None
     load = dict((await session.execute(
@@ -136,9 +154,11 @@ async def enroll(session: AsyncSession, workspace_id: UUID, sequence: Sequence, 
         for e in await session.scalars(select(Email).where(Email.lead_id.in_(ids), Email.step == 1, Email.status == "approved").order_by(Email.created_at)):
             firsts[e.lead_id] = e
     is_excluded = await ExclusionRepo(session).matcher()
+    is_bounced = await BounceRepo(session).matcher()
 
     for lead in leads:
         address = (lead.email or "").strip().lower()
+        keys = address_keys(lead.email, lead.domain)  # the address, its domain and every parent domain (FR-011)
         if not address:
             out.skip("No email address")
         elif lead.id in here:
@@ -147,14 +167,17 @@ async def enroll(session: AsyncSession, workspace_id: UUID, sequence: Sequence, 
             out.skip("In another running campaign")
         elif lead.id in answered:
             out.skip("Already replied, bounced or unsubscribed")
-        elif is_excluded(person_keys(lead.email, lead.domain)):
+        elif is_bounced(keys):
+            out.skip("On the bounce list")
+        elif is_excluded(keys):
             out.skip("On the do-not-contact list")
         elif wants_email and lead.id not in firsts:
             out.skip("No approved Coldbrew email for them yet")
         else:
-            sender = await pick_sender(session, workspace_id)
+            sender = await pick_sender(session, sequence)
             if sender is None:
-                out.skip("No connected mailbox to send from")
+                chose = bool(sequence.sender_tags or sequence.sender_ids)
+                out.skip("No connected mailbox in this campaign" if chose else "No connected mailbox to send from")
                 continue
             first = firsts.get(lead.id)
             claimed = await session.scalar(
@@ -236,7 +259,58 @@ class TickSummary:
     dry_run: int = 0
     failed: int = 0
     skipped: int = 0
+    bounced: int = 0  # refused for good by the receiving server (specs/002-sending-rules FR-006)
     notes: list[str] = field(default_factory=list)
+
+
+def unsubscribe_link(sequence: Sequence, step: SequenceStep, enrollment: Enrollment) -> str | None:
+    """The lead's one-click unsubscribe page for this email, when the campaign puts a link in it (every email, or the
+    first only), on Coldbrew's public address (APP_URL, else the first AUTHORIZED_URLS). Decided at send time, so a
+    changed setting applies to emails not yet sent (specs/002-sending-rules FR-016)."""
+    from config import get_settings
+    from services.own_rules import make_token, unsubscribe_key
+
+    if sequence.unsubscribe_link == "off" or (sequence.unsubscribe_link == "first" and step.step_order != 1):
+        return None
+    settings = get_settings()
+    base = (settings.app_url or next(iter(settings.authorized_url_list), "")).rstrip("/")
+    try:
+        key = unsubscribe_key(settings.unsubscribe_secret, settings.api_secret)
+    except ValueError:
+        return None
+    return f"{base}/unsubscribe/{make_token(enrollment.id, key)}" if base else None
+
+
+def permanent_refusal(exc: Exception, address: str | None) -> str | None:
+    """The server's answer when it refused this recipient for good at send time (a 5xx to RCPT), else None. A 4xx is
+    temporary (retried as before); sign-in, connection and message-content errors are the mailbox's or the email's
+    problem, not the address's, so they stay failures."""
+    if isinstance(exc, smtplib.SMTPRecipientsRefused):
+        refused = {k.lower(): v for k, v in exc.recipients.items()}
+        code, text = refused.get((address or "").lower(), next(iter(refused.values()), (0, b"")))
+        if 500 <= int(code) < 600:
+            return f"{code} {text.decode(errors='replace') if isinstance(text, bytes) else text}".strip()
+    return None
+
+
+async def _bounced_at_send(session: AsyncSession, enrollment: Enrollment, lead: Lead, step: SequenceStep, account: SenderAccount,
+                           subject: str, body: str, answer: str, now: datetime, variant: dict | None = None) -> None:  # fmt: skip
+    """Record a send the receiving server refused for good: the step run, the address on the bounce list, and a bounce
+    event (its trigger stops the lead where the campaign's stop-on-bounce rule is on)."""
+    run = StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
+                  status="bounced", subject=subject, body=body, error=answer[:500], **(variant or {}))  # fmt: skip
+    session.add(run)
+    await session.flush()
+    await session.execute(insert(InboundEvent).values(
+        workspace_id=enrollment.workspace_id, sender_account_id=account.id, enrollment_id=enrollment.id, lead_id=lead.id, type="bounce",
+        message_id=f"<bounce-{run.id}@coldbrew.local>", from_email=(lead.email or "").lower(), subject=subject[:500],
+        snippet=answer[:280], folder="send", received_at=now,
+    ).on_conflict_do_nothing(index_elements=[InboundEvent.sender_account_id, InboundEvent.message_id]))  # fmt: skip
+    await session.commit()
+    await BounceRepo(session).add("email", lead.email or "", "send_refused", detail=answer, sequence_id=enrollment.sequence_id, lead_id=lead.id)
+    if enrollment.status == "active":  # stop-on-bounce off: not stopped by the rule, but the bounce list keeps it unsent
+        enrollment.next_run_at = now
+        await session.commit()
 
 
 def smtp_send(account: SenderAccount, password: str, message) -> None:
@@ -284,6 +358,46 @@ async def _usage_today(session: AsyncSession, account_id: UUID, today) -> int:
     return int(await session.scalar(select(SenderUsage.sent).where(SenderUsage.sender_account_id == account_id, SenderUsage.day == today)) or 0)
 
 
+# ---------- Variants and spintax (specs/004-sequence-variants) ----------
+
+ESCAPED = re.compile(r"\\[{|}]")
+
+
+def spun(text: str, rng: random.Random) -> str:
+    """One version of a step's text: an option picked per spintax group, escapes written plainly. Text with neither is
+    returned as it is, so plain steps send exactly what they sent before (FR-021)."""
+    from services import spintax
+
+    if not text or ("|" not in text and not ESCAPED.search(text)):
+        return text
+    if spintax.versions(text) == 1 and not ESCAPED.search(text):
+        return text
+    return spintax.spin(text, rng)
+
+
+async def variant_for(session: AsyncSession, enrollment: Enrollment, step: SequenceStep) -> StepVariant | None:
+    """The variant of `step` this lead gets: the one an earlier attempt of the step used (a retry keeps it), else the
+    active one furthest below its share of the split (own_rules.pick_variant). None for a step without variants."""
+    from services.own_rules import pick_variant
+
+    variants = list(await session.scalars(select(StepVariant).where(StepVariant.step_id == step.id).order_by(StepVariant.letter)))
+    if len(variants) < 2:
+        return None
+    earlier = await session.scalar(
+        select(StepRun.variant_id).where(StepRun.enrollment_id == enrollment.id, StepRun.step_id == step.id, StepRun.variant_id.is_not(None))
+        .order_by(StepRun.ran_at).limit(1)
+    )  # fmt: skip
+    if (kept := next((v for v in variants if v.id == earlier), None)) is not None:
+        return kept
+    counts = dict((await session.execute(
+        select(StepRun.variant_id, func.count(func.distinct(StepRun.enrollment_id)))
+        .where(StepRun.step_id == step.id, StepRun.variant_id.is_not(None)).group_by(StepRun.variant_id)
+    )).all())  # fmt: skip
+    weights = {v.letter: v.weight if step.split == "percent" else 1 for v in variants}
+    letter = pick_variant(weights, {v.letter: counts.get(v.id, 0) for v in variants}, {v.letter for v in variants if v.paused})
+    return next(v for v in variants if v.letter == letter)
+
+
 async def send_due(
     session: AsyncSession,
     live: bool,
@@ -300,9 +414,20 @@ async def send_due(
     today = now.date()
     vault = Vault(session)
     is_excluded = await ExclusionRepo(session).matcher()
+    is_bounced = await BounceRepo(session).matcher()
     accounts = list(await session.scalars(select(SenderAccount).where(SenderAccount.status == "ok", SenderAccount.pool == "sending")))
     settings = await load_settings(session)
     sent_by_ws: dict[UUID, int] = {}
+    # Campaigns with a daily limit of their own, and what each sent today (UTC day, every step; specs/002-sending-rules FR-020).
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    limits = dict((await session.execute(
+        select(Sequence.id, Sequence.daily_limit).where(Sequence.daily_limit.is_not(None), Sequence.status == "active"))).all())  # fmt: skip
+    sent_by_campaign: dict[UUID, int] = dict((await session.execute(
+        select(Enrollment.sequence_id, func.count()).select_from(StepRun).join(Enrollment, Enrollment.id == StepRun.enrollment_id)
+        .where(StepRun.status == "sent", StepRun.ran_at >= day_start, StepRun.ran_at < day_start + timedelta(days=1),
+               Enrollment.sequence_id.in_(list(limits)))
+        .group_by(Enrollment.sequence_id)
+    )).all()) if limits else {}  # fmt: skip
     for account in accounts:
         s = settings.get(account.workspace_id, SETTINGS_DEFAULTS)
         if s.sending_paused:
@@ -316,20 +441,34 @@ async def send_due(
                     .where(SenderAccount.workspace_id == account.workspace_id, SenderUsage.day == today)) or 0)  # fmt: skip
             if sent_by_ws[account.workspace_id] >= s.workspace_daily_cap:
                 continue
-        if live:
-            # A random gap between one mailbox's sends (the workspace's min to max minutes), so it never sends in bursts.
-            last = await session.scalar(select(func.max(StepRun.ran_at)).where(StepRun.sender_account_id == account.id, StepRun.status == "sent"))
-            if last is not None and now - last < timedelta(minutes=rng.uniform(s.min_gap_minutes, s.max_gap_minutes)):
-                continue
+        # What goes first when the mailbox can't send everything due: the campaign's send priority (follow-ups, or new
+        # leads), then whatever has waited longest (specs/002-sending-rules FR-019). Still one email per pass.
+        first_choice = case(
+            (and_(Sequence.send_priority == "followups", Enrollment.next_step_order > 1), 0),
+            (and_(Sequence.send_priority == "new_first", Enrollment.next_step_order == 1), 0),
+            else_=1,
+        )
+        full = [sid for sid, limit in limits.items() if sent_by_campaign.get(sid, 0) >= limit] if live else []
+        due = (select(Enrollment, Sequence).join(Sequence, Sequence.id == Enrollment.sequence_id)
+               .where(Enrollment.sender_account_id == account.id, Enrollment.status == "active", Sequence.status == "active",
+                      Enrollment.next_run_at.is_not(None), Enrollment.next_run_at <= now))  # fmt: skip
+        if full:
+            due = due.where(Sequence.id.not_in(full))  # campaigns at their own daily limit wait for tomorrow
         row = (await session.execute(
-            select(Enrollment, Sequence).join(Sequence, Sequence.id == Enrollment.sequence_id)
-            .where(Enrollment.sender_account_id == account.id, Enrollment.status == "active", Sequence.status == "active",
-                   Enrollment.next_run_at.is_not(None), Enrollment.next_run_at <= now)
-            .order_by(Enrollment.next_run_at).limit(1).with_for_update(of=Enrollment, skip_locked=True)
+            due.order_by(first_choice, Enrollment.next_run_at).limit(1).with_for_update(of=Enrollment, skip_locked=True)
         )).first()  # fmt: skip
         if row is None:
             continue
         enrollment, sequence = row
+        if live:
+            # A random gap between one mailbox's sends, so it never sends in bursts: the campaign's own send delay, else
+            # the workspace's (specs/002-sending-rules FR-022).
+            lo, hi = ((sequence.min_gap_minutes, sequence.max_gap_minutes) if sequence.min_gap_minutes
+                      else (s.min_gap_minutes, s.max_gap_minutes))  # fmt: skip
+            last = await session.scalar(select(func.max(StepRun.ran_at)).where(StepRun.sender_account_id == account.id, StepRun.status == "sent"))
+            if last is not None and now - last < timedelta(minutes=rng.uniform(lo, hi)):
+                await session.commit()  # nothing changed; ends the transaction so the row lock goes (objects stay loaded)
+                continue
         if not in_window(sequence.schedule, now):
             enrollment.next_run_at = next_send_time(sequence.schedule, now, rng)
             await session.commit()
@@ -340,10 +479,18 @@ async def send_due(
             enrollment.status, enrollment.stop_reason, enrollment.next_run_at = "completed", None, None
             await session.commit()
             continue
-        if hit := is_excluded(person_keys(lead.email, lead.domain)):
+        keys = address_keys(lead.email, lead.domain)
+        if hit := is_excluded(keys):
             enrollment.status, enrollment.stop_reason, enrollment.next_run_at = "stopped", "do_not_contact", None
-            session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id,
+            session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id,
                                 sender_account_id=account.id, status="skipped", error=exclusion_note(hit)))  # fmt: skip
+            out.skipped += 1
+            await session.commit()
+            continue
+        if bounced := is_bounced(keys):
+            enrollment.status, enrollment.stop_reason, enrollment.next_run_at = "stopped", "bounce_list", None
+            session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id,
+                                sender_account_id=account.id, status="skipped", error=f"On the bounce list ({bounced.key_value})"))  # fmt: skip
             out.skipped += 1
             await session.commit()
             continue
@@ -356,7 +503,7 @@ async def send_due(
                 said = await session.scalar(select(StepRun.id).where(StepRun.enrollment_id == enrollment.id, StepRun.step_id == step.id,
                                                                      StepRun.status == "skipped", StepRun.error == why))  # fmt: skip
                 if said is None:
-                    session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id,
+                    session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id,
                                         sender_account_id=account.id, status="skipped", error=why))  # fmt: skip
                 enrollment.next_run_at = next_send_time(sequence.schedule, now + timedelta(hours=1), rng)
                 out.skipped += 1
@@ -367,25 +514,33 @@ async def send_due(
             select(StepRun).where(StepRun.enrollment_id == enrollment.id, StepRun.status.in_(("sent", "dry_run")))
             .order_by(StepRun.ran_at).limit(1)
         )  # fmt: skip
+        # Which version of the step this lead gets, and one pick per spintax group (specs/004-sequence-variants).
+        chosen = await variant_for(session, enrollment, step)
+        tagged = {"variant_id": chosen.id, "variant": chosen.letter} if chosen else {}
+        template_subject, template_body = (chosen.subject, chosen.body) if chosen else (step.subject, step.body)
         try:
-            body = render(step.body, values)
+            body = render(spun(template_body, rng), values)
             threaded = step.thread_mode == "reply" and first_run is not None
-            subject = reply_subject(first_run.subject) if threaded else render(step.subject, values)
+            subject = reply_subject(first_run.subject) if threaded else render(spun(template_subject, rng), values)
         except MissingValue as missing:
             enrollment.status, enrollment.next_run_at = "paused", None
-            session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
-                                status="skipped", error=f"Step {step.step_order} uses {{{{{missing.name}}}}}, which is empty for this lead. Add a fallback like {{{{{missing.name}|...}}}}."))  # fmt: skip
+            session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
+                                status="skipped", error=f"Step {step.step_order} uses {{{{{missing.name}}}}}, which is empty for this lead. Add a fallback like {{{{{missing.name}|...}}}}.",
+                                **tagged))  # fmt: skip
             out.skipped += 1
             await session.commit()
             continue
+        link = unsubscribe_link(sequence, step, enrollment)
         outgoing = Outgoing(from_name=values["senderName"], from_email=account.from_email, to_email=lead.email, subject=subject, body=body,
-                            signature=values["signature"], in_reply_to=enrollment.thread_message_id if threaded else None)  # fmt: skip
+                            signature=values["signature"], in_reply_to=enrollment.thread_message_id if threaded else None,
+                            unsubscribe_url=link, unsubscribe_text=sequence.unsubscribe_text, one_click_url=f"{link}/one-click" if link else None,
+                            to_name=f"{lead.first_name} {lead.last_name}".strip() if sequence.include_recipient_name else "")  # fmt: skip
 
         if not live:
             logged = await session.scalar(select(StepRun.id).where(StepRun.enrollment_id == enrollment.id, StepRun.step_id == step.id, StepRun.status == "dry_run"))
             if logged is None:
-                session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
-                                    status="dry_run", subject=subject, body=body))  # fmt: skip
+                session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
+                                    status="dry_run", subject=subject, body=body, **tagged))  # fmt: skip
                 out.dry_run += 1
             # Not moved on: it's sent for real once live sending is on. Checked again in the next window.
             enrollment.next_run_at = next_send_time(sequence.schedule, now + timedelta(hours=1), rng)
@@ -399,13 +554,19 @@ async def send_due(
                 raise smtplib.SMTPAuthenticationError(535, b"No saved password")
             await asyncio.to_thread(deliver, account, password, message)
         except Exception as exc:  # noqa: BLE001 - recorded, retried later, never fatal for the tick
+            if refused := permanent_refusal(exc, lead.email):
+                await _bounced_at_send(session, enrollment, lead, step, account, subject, body, refused, now, tagged)
+                out.bounced += 1
+                continue
             error = mail_check._friendly(exc, "SMTP", mail_check.Endpoint(account.smtp_host, account.smtp_port, account.smtp_security, "", ""))
-            session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
-                                status="failed", subject=subject, body=body, error=error))  # fmt: skip
-            if isinstance(exc, smtplib.SMTPAuthenticationError):
-                account.status, account.last_error, account.last_checked_at = "failed", error, now
+            # Earlier failed attempts, counted before this one is added (the session autoflushes on the count, so counting
+            # after would hold this attempt twice and stop the lead one attempt early), plus this one.
             failures = int(await session.scalar(select(func.count()).select_from(StepRun).where(
                 StepRun.enrollment_id == enrollment.id, StepRun.step_id == step.id, StepRun.status == "failed")) or 0) + 1  # fmt: skip
+            session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
+                                status="failed", subject=subject, body=body, error=error, **tagged))  # fmt: skip
+            if isinstance(exc, smtplib.SMTPAuthenticationError):
+                account.status, account.last_error, account.last_checked_at = "failed", error, now
             if failures >= MAX_FAILURES:
                 enrollment.status, enrollment.stop_reason, enrollment.next_run_at = "stopped", "failed", None
             else:
@@ -414,13 +575,15 @@ async def send_due(
             await session.commit()
             continue
 
-        session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
-                            status="sent", message_id=message_id, subject=subject, body=body))  # fmt: skip
+        session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
+                            status="sent", message_id=message_id, subject=subject, body=body, **tagged))  # fmt: skip
         await session.execute(
             insert(SenderUsage).values(sender_account_id=account.id, day=today, sent=1)
             .on_conflict_do_update(index_elements=[SenderUsage.sender_account_id, SenderUsage.day], set_={"sent": SenderUsage.sent + 1})
         )  # fmt: skip
         enrollment.thread_message_id = enrollment.thread_message_id or message_id
+        if sequence.id in limits:
+            sent_by_campaign[sequence.id] = sent_by_campaign.get(sequence.id, 0) + 1
         if step.step_order == 1 and enrollment.email_id:
             await session.execute(update(Email).where(Email.id == enrollment.email_id).values(status="sent", sent_at=now))
         following = await session.scalar(
@@ -494,6 +657,7 @@ class ReadSummary:
     read: int = 0
     recorded: dict[str, int] = field(default_factory=dict)
     failed: list[str] = field(default_factory=list)
+    tagged: int = 0  # replies the AI tagged this pass (specs/003-master-inbox)
 
 
 async def _match(session: AsyncSession, account: SenderAccount, inbound) -> tuple[Enrollment | None, Lead | None]:
@@ -503,6 +667,17 @@ async def _match(session: AsyncSession, account: SenderAccount, inbound) -> tupl
         run = await session.scalar(select(StepRun).where(StepRun.message_id.in_(inbound.refers_to), StepRun.status == "sent").limit(1))
         if run is not None:
             enrollment = await session.get(Enrollment, run.enrollment_id)
+            return enrollment, (await session.get(Lead, enrollment.lead_id)) if enrollment else None
+        # An answer someone sent from the Master Inbox (specs/003-master-inbox): the same conversation.
+        from models import Conversation, InboxMessage
+
+        enrollment_id = await session.scalar(
+            select(Conversation.enrollment_id).join(InboxMessage, InboxMessage.conversation_id == Conversation.id)
+            .where(InboxMessage.message_id.in_(inbound.refers_to), InboxMessage.kind == "answer", Conversation.workspace_id == account.workspace_id)
+            .limit(1)
+        )  # fmt: skip
+        if enrollment_id is not None:
+            enrollment = await session.get(Enrollment, enrollment_id)
             return enrollment, (await session.get(Lead, enrollment.lead_id)) if enrollment else None
     address = inbound.failed_recipient if inbound.type == "bounce" else inbound.from_email
     if not address:
@@ -521,14 +696,18 @@ async def read_inboxes(
     fetch: Callable[[SenderAccount, str, datetime], list[tuple[str, bytes]]] = fetch_recent,
     alert: Callable[[Lead], Any] | None = None,
     warmup_markers: list[str] | None = None,
+    tag: Callable[[str, str], Any] | None = None,
 ) -> ReadSummary:
     """One inbox tick: every mailbox with IMAP, inbox and spam. Each matched email is stored once (by mailbox and
     Message-ID); the database trigger stops the lead's campaigns on a reply, bounce or unsubscribe, and a new reply
     emails the team."""
+    from services import inbox, subsequences  # both send through this module
+
     now = now or datetime.now(UTC)
     alert = alert or notify.reply_received
     out = ReadSummary()
     vault = Vault(session)
+    to_tag: list[inbox.Untagged] = []
     accounts = list(await session.scalars(select(SenderAccount).where(SenderAccount.imap_host.is_not(None), SenderAccount.status != "paused")))
     for account in accounts:
         password = await vault.read(account.imap_secret_id)
@@ -548,18 +727,76 @@ async def read_inboxes(
             enrollment, lead = await _match(session, account, inbound)
             if lead is None:
                 continue
+            whole = full_text(msg)  # kept for the Master Inbox (specs/003-master-inbox FR-004)
             new = await session.scalar(
                 insert(InboundEvent).values(
                     workspace_id=account.workspace_id, sender_account_id=account.id, enrollment_id=enrollment.id if enrollment else None,
                     lead_id=lead.id, type=inbound.type, message_id=inbound.message_id,
                     in_reply_to=inbound.refers_to[0] if inbound.refers_to else None, from_email=inbound.from_email,
                     subject=inbound.subject[:500], snippet=inbound.snippet, folder=folder, received_at=inbound.received_at,
+                    body=whole.body, quoted=whole.quoted, has_attachments=whole.has_attachments, truncated=whole.truncated,
                 ).on_conflict_do_nothing(index_elements=[InboundEvent.sender_account_id, InboundEvent.message_id]).returning(InboundEvent.id)
             )  # fmt: skip
             await session.commit()
             if new is None:
                 continue
+            if enrollment is not None:  # the Master Inbox's conversation (specs/003-master-inbox)
+                conversation_id = await inbox.record_event(session, enrollment, new, inbound.type, inbound.received_at)
+                if inbound.type == "reply" and conversation_id is not None:
+                    to_tag.append(inbox.Untagged(new, conversation_id, account.workspace_id, lead.id, enrollment.id, whole.body, inbound.refers_to))
+                    # A phrase in the reply starts the campaign's subsequences on it (specs/004-sequence-variants).
+                    await subsequences.on_reply(session, enrollment, new, whole.body, now)
+                elif inbound.type == "auto_reply" and conversation_id is not None:
+                    await inbox.after_auto_tag(session, conversation_id, new, now)
             out.recorded[inbound.type] = out.recorded.get(inbound.type, 0) + 1
+            sequence_id = enrollment.sequence_id if enrollment else None
+            if inbound.type == "bounce":
+                await BounceRepo(session).add("email", inbound.failed_recipient or lead.email or "", "delivery_notice",
+                                              detail=inbound.snippet, sequence_id=sequence_id, lead_id=lead.id)  # fmt: skip
+            elif inbound.type == "unsubscribe":
+                await ExclusionRepo(session).add_unsubscribe(lead.email or inbound.from_email, "reply_classification", lead.id, sequence_id)
+            # Outbound webhooks (specs/008-security-team): queued only, never sent from here.
+            if (hook := WEBHOOK_EVENTS.get(inbound.type)) and enrollment is not None:
+                await webhooks_out.lead_event(session, hook, enrollment.id, at=inbound.received_at, mailbox=account.from_email)
             if inbound.type == "reply":
+                await stop_company(session, lead)
                 await alert(lead)
+    # Tags, after every mailbox is read: a reply is already in the inbox (Neutral) before the AI answers (FR-011).
+    if to_tag:
+        if tag is None:
+            from config import get_settings
+            from services.reply_tagger import default_tagger
+
+            tag = default_tagger(get_settings())
+        if tag is not None:
+            out.tagged = await inbox.tag_replies(session, to_tag, tag)
+        # The tag each reply ended with (the AI's, or Neutral) starts subsequences that allow automatic tags.
+        for item in to_tag:
+            await inbox.after_auto_tag(session, item.conversation_id, item.event_id, now)
     return out
+
+
+async def stop_company(session: AsyncSession, lead: Lead) -> int:
+    """A lead replied: in every campaign of the workspace set to "Stop the rest of the company when a lead replies",
+    stop the other leads at the same company (specs/002-sending-rules FR-002). A free-mail domain is no company.
+    Returns how many enrollments it stopped."""
+    from services.own_rules import company_domain
+
+    domain = company_domain(website=lead.website, domain=lead.domain, email=lead.email)
+    if domain is None:
+        return 0
+    like = f"%{domain}"
+    rows = (await session.execute(
+        select(Enrollment, Lead).join(Lead, Lead.id == Enrollment.lead_id).join(Sequence, Sequence.id == Enrollment.sequence_id)
+        .where(Enrollment.workspace_id == lead.workspace_id, Enrollment.status.in_(("active", "paused")), Sequence.stop_company.is_(True),
+               Enrollment.lead_id != lead.id,
+               or_(func.lower(Lead.email).like(like), func.lower(Lead.domain).like(like), func.lower(Lead.website).like(f"%{domain}%")))
+        .with_for_update(of=Enrollment, skip_locked=True)
+    )).all()  # fmt: skip
+    stopped = 0
+    for enrollment, colleague in rows:
+        if company_domain(website=colleague.website, domain=colleague.domain, email=colleague.email) == domain:
+            enrollment.status, enrollment.stop_reason, enrollment.next_run_at = "stopped", "company_replied", None
+            stopped += 1
+    await session.commit()
+    return stopped

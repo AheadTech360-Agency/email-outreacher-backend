@@ -28,7 +28,14 @@ HOW_TO_WRITE = {
 
 @router.get("", response_model=list[ExclusionOut])
 async def list_exclusions(exclusions: ExclusionRepo = Depends(get_exclusion_repo)) -> list[ExclusionOut]:
-    return [ExclusionOut.model_validate(e) for e in await exclusions.list()]
+    from routers.bounces import refs  # the same lead / campaign references the bounce list shows
+
+    rows = await exclusions.list()
+    session = getattr(exclusions, "session", None)
+    campaigns, leads = await refs(session, rows) if session is not None else ({}, {})
+    return [ExclusionOut.model_validate(e).model_copy(update={"lead": leads.get(getattr(e, "lead_id", None)),
+                                                              "campaign": campaigns.get(getattr(e, "sequence_id", None))})
+            for e in rows]  # fmt: skip
 
 
 @router.post("", response_model=ExclusionOut, status_code=201)
@@ -38,7 +45,8 @@ async def add_exclusion(
     value = normalize_key(body.key_type, body.value)
     if not value:
         raise HTTPException(status_code=422, detail=f"That isn't {HOW_TO_WRITE[body.key_type]}.")
-    entry = {"key_type": body.key_type, "key_value": value, "reason": body.reason, "business_name": body.business_name.strip(), "note": body.note.strip()}
+    entry = {"key_type": body.key_type, "key_value": value, "reason": body.reason, "business_name": body.business_name.strip(), "note": body.note.strip(),
+             "source": "manual"}
     added = await exclusions.add([entry], user.id)
     if not added:
         raise HTTPException(status_code=409, detail=f"{value} is already on the list.")

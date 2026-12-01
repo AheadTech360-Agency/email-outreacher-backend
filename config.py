@@ -1,7 +1,7 @@
 from functools import lru_cache
 from uuid import UUID
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -83,6 +83,13 @@ class Settings(BaseSettings):
     anthropic_base_url: str | None = None
     # The page named in the website reader's User-Agent, for site owners who want to know who's reading.
     bot_info_url: str = "https://aheadtech360.com"
+    # E2E test harness only (specs/001-sending-e2e-harness): comma-separated host names a mailbox connection test may
+    # reach although they resolve to a private address (services/mail_check.public_host). Honoured only when
+    # ENVIRONMENT=e2e, and the app refuses to start with it set in production.
+    mail_host_allowlist: str = ""
+    # The key one-click unsubscribe links are signed with (services/own_rules.py). Empty: derived from API_SECRET, so
+    # nothing needs setting; set it to sign links with a key of its own (changing it makes links already sent invalid).
+    unsubscribe_secret: str | None = None
 
     # An email to the team whenever a lead replies (services/notify.py). Port 465 is SSL; any other uses STARTTLS.
     smtp_host: str | None = None
@@ -108,6 +115,22 @@ class Settings(BaseSettings):
     # Warm-up mail the inbox reader drops, besides any email with a warm-up header: comma-separated markers your
     # warm-up tool puts in the subject or body (its tag or code). Warm-up mail never counts as a reply.
     own_warmup_markers: str = ""
+    # Outbound webhooks (specs/008-security-team): only https to public hosts, unless this is on (the e2e harness's
+    # local receiver). Never turn it on in production.
+    webhooks_allow_http: bool = False
+
+    @property
+    def mail_host_allow(self) -> set[str]:
+        """MAIL_HOST_ALLOWLIST's hosts, lowercased; always empty outside the E2E harness."""
+        if self.environment.strip().lower() != "e2e":
+            return set()
+        return {h.strip().lower() for h in self.mail_host_allowlist.split(",") if h.strip()}
+
+    @model_validator(mode="after")
+    def _no_mail_host_allowlist_in_production(self) -> "Settings":
+        if self.environment.strip().lower() == "production" and self.mail_host_allowlist.strip():
+            raise ValueError("MAIL_HOST_ALLOWLIST is for the E2E test harness only and must not be set in production.")
+        return self
 
     @property
     def warmup_marker_list(self) -> list[str]:

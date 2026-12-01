@@ -291,7 +291,7 @@ class WorkspaceMembersIn(ApiModel):
 
 # ---------- Do-not-contact list ----------
 
-ExclusionReason = Literal["current_client", "past_client", "do_not_contact", "competitor", "other"]
+ExclusionReason = Literal["current_client", "past_client", "do_not_contact", "competitor", "other", "unsubscribed"]
 
 
 class ExclusionIn(ApiModel):
@@ -307,6 +307,12 @@ class ExcludeCompanyIn(ApiModel):
     note: str = Field(default="", max_length=1000)
 
 
+class ExclusionRef(ApiModel):
+    id: UUID
+    name: str
+    email: str | None = None
+
+
 class ExclusionOut(ApiModel):
     id: UUID
     key_type: str
@@ -315,6 +321,10 @@ class ExclusionOut(ApiModel):
     business_name: str
     note: str
     created_at: datetime
+    # Where it came from (specs/002-sending-rules): unsubscribe_link | reply_classification | manual; null before.
+    source: str | None = None
+    lead: ExclusionRef | None = None
+    campaign: ExclusionRef | None = None
 
 
 # ---------- Sending: mailboxes (CheapSequencer) and their domains (CheapInboxes) ----------

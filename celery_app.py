@@ -46,6 +46,12 @@ app.conf.update(
             "schedule": float(settings.own_sending_tick_seconds),
             "options": {"expires": float(settings.own_sending_tick_seconds)},
         },
+        # Outbound webhooks (specs/008-security-team): queued by the reader and the inbox, delivered here.
+        "own-webhooks": {
+            "task": "coldbrew.own_webhooks",
+            "schedule": 60.0,
+            "options": {"expires": 60.0},
+        },
         "own-read": {
             "task": "coldbrew.own_read",
             "schedule": float(settings.own_sending_tick_seconds),

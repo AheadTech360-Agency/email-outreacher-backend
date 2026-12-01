@@ -30,6 +30,8 @@ class AuthError(Exception):
 class TokenClaims:
     auth_user_id: UUID
     email: str
+    # The Supabase Auth session the token belongs to (specs/008-security-team); None in older tokens.
+    session_id: UUID | None = None
 
 
 @dataclass
@@ -77,4 +79,9 @@ async def verify(token: str, jwks_url: str, issuer: str) -> TokenClaims:
     email = (claims.get("email") or "").strip().lower()
     if not claims.get("sub") or not email:
         raise AuthError("That sign-in has no account email.")
-    return TokenClaims(UUID(claims["sub"]), email)
+    sid = claims.get("session_id")
+    try:
+        session_id = UUID(sid) if sid else None
+    except ValueError:
+        session_id = None
+    return TokenClaims(UUID(claims["sub"]), email, session_id)

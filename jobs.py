@@ -151,6 +151,10 @@ async def own_send() -> dict:
                     await ensure_icp_campaigns(session, workspace_id, icps)
                 write = coldbrew_writer(writer, lead_intel) if writer else None
                 summary = await send_due(session, live=settings.own_sending_live, write_follow_up=write)
+                # Subsequence emails, in the same tick and within the same mailbox limits (specs/004-sequence-variants).
+                from services.subsequences import send_subsequences
+
+                branches = await send_subsequences(session, live=settings.own_sending_live)
                 # LinkedIn and Instagram campaigns, through Unipile (dry run unless OWN_SOCIAL_LIVE).
                 from services.own_social import send_social_due, social_writer
                 from services.unipile import UnipileClient
@@ -162,7 +166,7 @@ async def own_send() -> dict:
             finally:
                 await conn.rollback()
         return {"live": settings.own_sending_live, "sent": summary.sent, "dry_run": summary.dry_run,
-                "failed": summary.failed, "skipped": summary.skipped,
+                "failed": summary.failed, "skipped": summary.skipped, "subsequences_sent": branches.sent,
                 "social": {"live": settings.own_social_live, "sent": social.sent, "dry_run": social.dry_run, "failed": social.failed,
                            "skipped": social.skipped, "replies": social.replies, "notes": social.notes}}  # fmt: skip
     finally:
@@ -181,6 +185,17 @@ async def own_read() -> dict:
         async with get_sessionmaker()() as session:
             summary = await read_inboxes(session, warmup_markers=get_settings().warmup_marker_list)
         return {"read": summary.read, "recorded": summary.recorded, "failed": summary.failed}
+    finally:
+        await get_engine().dispose()
+
+
+async def own_webhooks() -> dict:
+    """One outbound webhook pass (specs/008-security-team): send what's due, retry what failed. Fresh event loop."""
+    from services.webhooks_out import deliver_due
+
+    try:
+        async with get_sessionmaker()() as session:
+            return await deliver_due(session)
     finally:
         await get_engine().dispose()
 

@@ -12,7 +12,7 @@ from sqlalchemy.orm import aliased, defer, load_only
 
 from models import (
     Company, CompanyPage, Email, EmailFeedback, ExampleEmail, IcpCampaign, IcpProfile, Product, Settings, Insight, Lead, Post, Prompt, PromptVersion, ProviderCall, Stakeholder,
-    Exclusion, Job, QueuedAddress, QuickstartRun, SendEvent, SmartList, SmartListMember, User, Workspace, WorkspaceCompany, WorkspaceMember, FALLBACK_2, FALLBACK_3, FALLBACK_4, FALLBACK_5,
+    Bounce, Exclusion, Job, QueuedAddress, QuickstartRun, SendEvent, SmartList, SmartListMember, User, Workspace, WorkspaceCompany, WorkspaceMember, FALLBACK_2, FALLBACK_3, FALLBACK_4, FALLBACK_5,
 )  # fmt: skip
 from services.apify import Employee, FetchedPost, linkedin_slug, search_name
 from services.cost_estimate import DEFAULT_ESTIMATE, upgrade as upgrade_estimate
@@ -570,7 +570,7 @@ def person_keys(email: str | None, domain: str | None = None) -> list[tuple[str,
 
 REASON_LABEL = {
     "current_client": "a current client", "past_client": "a past client", "do_not_contact": "asked not to be contacted",
-    "competitor": "a competitor", "other": "on the list",
+    "competitor": "a competitor", "other": "on the list", "unsubscribed": "unsubscribed",
 }  # fmt: skip
 
 
@@ -627,6 +627,73 @@ class ExclusionRepo:
 
     async def match(self, keys: list[tuple[str, str]]) -> Exclusion | None:
         return await excluded(self.session, keys)
+
+    async def remove_email(self, address: str) -> int:
+        """Take one address off the list (the Master Inbox's "Remove from blacklist", specs/003-master-inbox FR-016):
+        only its own entry; a domain entry covering it stays. Returns how many entries were removed."""
+        value = (address or "").strip().lower()
+        if "@" not in value:
+            return 0
+        result = await self.session.execute(delete(Exclusion).where(Exclusion.key_type == "email", Exclusion.key_value == value))
+        await self.session.commit()
+        return int(result.rowcount or 0)
+
+    async def add_unsubscribe(self, address: str, source: str, lead_id: UUID | None = None, sequence_id: UUID | None = None) -> bool:
+        """Put an address that unsubscribed on the list (specs/002-sending-rules FR-008). An entry already there for it
+        stays as it is (never downgraded); returns whether one was added."""
+        value = (address or "").strip().lower()
+        if "@" not in value:
+            return False
+        added = await self.session.scalar(
+            insert(Exclusion).values(key_type="email", key_value=value, reason="unsubscribed", source=source, lead_id=lead_id,
+                                     sequence_id=sequence_id, note="Unsubscribed from Coldbrew's emails")
+            .on_conflict_do_nothing().returning(Exclusion.id)
+        )  # fmt: skip
+        await self.session.commit()
+        return added is not None
+
+
+class BounceRepo:
+    """The bounce list (specs/002-sending-rules FR-007): addresses and domains the receiving server refused for good.
+    One list for every workspace."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+
+    async def list(self, q: str = "", limit: int = 100, offset: int = 0) -> tuple[list[Bounce], int]:
+        query = select(Bounce)
+        if q.strip():
+            query = query.where(Bounce.key_value.ilike(f"%{q.strip().lower()}%"))
+        total = int(await self.session.scalar(select(func.count()).select_from(query.subquery())) or 0)
+        rows = list(await self.session.scalars(query.order_by(Bounce.created_at.desc()).limit(limit).offset(offset)))
+        return rows, total
+
+    async def add(self, key_type: str, key_value: str, source: str, detail: str = "", sequence_id: UUID | None = None,
+                  lead_id: UUID | None = None, added_by: UUID | None = None) -> Bounce | None:  # fmt: skip
+        """The new entry, or None when the address or domain is already listed."""
+        row = await self.session.scalar(
+            insert(Bounce).values(key_type=key_type, key_value=key_value.strip().lower(), source=source, detail=detail[:500],
+                                  sequence_id=sequence_id, lead_id=lead_id, added_by=added_by)
+            .on_conflict_do_nothing().returning(Bounce)
+        )  # fmt: skip
+        await self.session.commit()
+        return row
+
+    async def get(self, bounce_id: UUID) -> Bounce | None:
+        return await self.session.get(Bounce, bounce_id)
+
+    async def delete(self, row: Bounce) -> None:
+        await self.session.delete(row)
+        await self.session.commit()
+
+    async def matcher(self):
+        """A function telling, from one read of the list, whether any of some keys is on it."""
+        rows = {(b.key_type, b.key_value): b for b in await self.session.scalars(select(Bounce))}
+
+        def hit(keys: list[tuple[str, str]]) -> Bounce | None:
+            return next((rows[k] for k in keys if k in rows), None)
+
+        return hit
 
 
 class SendingRepo:

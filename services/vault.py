@@ -4,6 +4,10 @@ Vault encrypts each secret at rest with a key Supabase holds outside the databas
 only the secret's id. A password is read back only here, server-side, at the moment a mailbox is signed in to, and it
 is never returned by any API. Approved by the user on 2026-11-10 ("Supabase Vault"), for these credentials only.
 
+Since 2026-11-30 also outbound webhook signing secrets (specs/008-security-team), approved by the user that day
+("Vault mein"): named coldbrew/webhook/{endpoint id}, shown to an admin only when made or rotated, read only to sign a
+delivery (services/webhooks_out.py).
+
 Every call runs in the caller's session, so a password and the account it belongs to are saved, or rolled back,
 together.
 """
@@ -14,6 +18,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 PREFIX = "coldbrew/sender"
+
+
+WEBHOOK_PREFIX = "coldbrew/webhook"
+
+
+def webhook_secret_name(endpoint_id: UUID) -> str:
+    return f"{WEBHOOK_PREFIX}/{endpoint_id}"
 
 
 def secret_name(account_id: UUID, kind: str) -> str:

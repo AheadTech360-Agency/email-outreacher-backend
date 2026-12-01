@@ -113,6 +113,12 @@ def own_read() -> dict:
     return _locked("read", jobs.own_read)
 
 
+@app.task(name="coldbrew.own_webhooks", acks_late=False)
+def own_webhooks() -> dict:
+    """Outbound webhooks: deliver what's due (jobs.own_webhooks). Never blocks sending or reading."""
+    return _locked("webhooks", jobs.own_webhooks)
+
+
 @app.task(name="coldbrew.own_warm", acks_late=False)
 def own_warm() -> dict:
     """The email warmer (jobs.own_warm). Dry run unless OWN_WARMUP_LIVE."""

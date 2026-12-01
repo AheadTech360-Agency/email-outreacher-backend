@@ -142,7 +142,10 @@ class WorkspaceMember(Base):
 
 
 EXCLUSION_KEY_TYPES = ("domain", "email", "phone", "place_id", "name_location")
-EXCLUSION_REASONS = ("current_client", "past_client", "do_not_contact", "competitor", "other")
+# unsubscribed: added by Coldbrew's own sending when a lead unsubscribes (migration 0046, specs/002-sending-rules).
+EXCLUSION_REASONS = ("current_client", "past_client", "do_not_contact", "competitor", "other", "unsubscribed")
+EXCLUSION_SOURCES = ("unsubscribe_link", "reply_classification", "manual", "master_inbox")  # master_inbox: 0048
+BOUNCE_SOURCES = ("send_refused", "delivery_notice", "manual")
 
 
 class Exclusion(Base):
@@ -166,6 +169,32 @@ class Exclusion(Base):
     # For people to recognise the entry; never used for matching.
     business_name: Mapped[str] = mapped_column(Text, server_default="")
     note: Mapped[str] = mapped_column(Text, server_default="")
+    added_by: Mapped[UUID | None] = _user_ref()
+    created_at: Mapped[datetime] = _created()
+    # Where the entry came from, and the lead and campaign it was about (0046); null for entries made before.
+    source: Mapped[str | None] = mapped_column(Text, default=None)
+    lead_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_leads.id", ondelete="SET NULL"), default=None)
+    sequence_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_sequences.id", ondelete="SET NULL"), default=None)
+
+
+class Bounce(Base):
+    """The bounce list (0046): an address or domain the receiving server refused for good. Never enrolled or emailed
+    again, by any campaign in any workspace (an undeliverable address is undeliverable for everyone)."""
+
+    __tablename__ = "eo_bounces"
+    __table_args__ = (
+        CheckConstraint("key_type in ('email', 'domain')", name="key_type"),
+        CheckConstraint(_in("source", BOUNCE_SOURCES), name="source"),
+        UniqueConstraint("key_type", "key_value", name="eo_bounces_key_key"),
+    )
+
+    id: Mapped[UUID] = _uuid_pk()
+    key_type: Mapped[str] = mapped_column(Text)
+    key_value: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    detail: Mapped[str] = mapped_column(Text, server_default="")  # the server's answer, e.g. "550 5.1.1 user unknown"
+    sequence_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_sequences.id", ondelete="SET NULL"), default=None)
+    lead_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_leads.id", ondelete="SET NULL"), default=None)
     added_by: Mapped[UUID | None] = _user_ref()
     created_at: Mapped[datetime] = _created()
 
@@ -1041,9 +1070,13 @@ class SenderAccount(Base):
     warmup_daily_target: Mapped[int] = mapped_column(SmallInteger, server_default="10")
     warmup_reply_percent: Mapped[int] = mapped_column(SmallInteger, server_default="30")
     warmup_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    # A sending mailbox that keeps warming while it sends (migration 0052, specs/007-warm-while-sending). Off by default.
+    warm_while_sending: Mapped[bool] = mapped_column(Boolean, server_default="false", default=False)
     status: Mapped[str] = mapped_column(Text, server_default="untested")
     last_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     last_error: Mapped[str | None] = mapped_column(Text, default=None)
+    # Labels a campaign can pick its mailboxes by (0046).
+    tags: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default="{}")
     created_by: Mapped[UUID | None] = _user_ref()
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
@@ -1071,6 +1104,21 @@ class Sequence(Base):
     channel: Mapped[str] = mapped_column(Text, server_default="email")
     lead_intel_icp_id: Mapped[UUID | None] = mapped_column(Uuid, default=None)
     schedule: Mapped[dict] = mapped_column(JSONB)
+    # The campaign's rules (0046, specs/002-sending-rules). Server defaults are today's behaviour, for campaigns made
+    # before; the API sets new campaigns' defaults (routers/campaigns.py).
+    stop_on_reply: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    stop_on_bounce: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    stop_on_unsubscribe: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    stop_company: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    send_priority: Mapped[str] = mapped_column(Text, server_default="followups")  # followups | new_first
+    daily_limit: Mapped[int | None] = mapped_column(Integer, default=None)
+    min_gap_minutes: Mapped[int | None] = mapped_column(Integer, default=None)  # null: the workspace's
+    max_gap_minutes: Mapped[int | None] = mapped_column(Integer, default=None)
+    unsubscribe_link: Mapped[str] = mapped_column(Text, server_default="off")  # off | all | first
+    unsubscribe_text: Mapped[str] = mapped_column(Text, server_default="Unsubscribe")
+    include_recipient_name: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    sender_tags: Mapped[list[str]] = mapped_column(ARRAY(Text), server_default="{}")  # both empty: every connected
+    sender_ids: Mapped[list[UUID]] = mapped_column(ARRAY(Uuid), server_default="{}")  #   sending mailbox
     created_by: Mapped[UUID | None] = _user_ref()
     created_at: Mapped[datetime] = _created()
     updated_at: Mapped[datetime] = _updated()
@@ -1093,6 +1141,82 @@ class SequenceStep(Base):
     subject: Mapped[str] = mapped_column(Text, server_default="")
     body: Mapped[str] = mapped_column(Text, server_default="")
     created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+    # How leads split across the step's variants (0049); only read when it has StepVariant rows.
+    split: Mapped[str] = mapped_column(Text, server_default="equal")
+
+
+VARIANT_LETTERS = ("A", "B", "C", "D", "E")
+SUBSEQUENCE_TRIGGERS = ("tag", "no_reply", "phrase")
+TRIGGER_TAGS = ("interested", "not_interested", "neutral", "out_of_office")
+RUN_STOP_REASONS = ("replied", "unsubscribed", "bounced", "do_not_contact", "bounce_list", "mailbox_removed", "failed")
+
+
+class StepVariant(Base):
+    """One version of a campaign email step, A to E (0049, specs/004-sequence-variants). A step with none sends its own
+    text; with two or more, each lead gets one of them (kept for retries), and variant A is mirrored into the step."""
+
+    __tablename__ = "eo_step_variants"
+    __table_args__ = (UniqueConstraint("step_id", "letter"),)
+    id: Mapped[UUID] = _uuid_pk()
+    step_id: Mapped[UUID] = mapped_column(ForeignKey("eo_sequence_steps.id", ondelete="CASCADE"))
+    letter: Mapped[str] = mapped_column(Text)
+    subject: Mapped[str] = mapped_column(Text, server_default="")
+    body: Mapped[str] = mapped_column(Text)
+    weight: Mapped[int] = mapped_column(SmallInteger, server_default="1")
+    paused: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class Subsequence(Base):
+    """A campaign's follow-up branch (0049): when its trigger happens for a lead (a tag, finishing without a reply, a
+    phrase in a reply), its emails go out in the lead's thread from the lead's mailbox, once per lead."""
+
+    __tablename__ = "eo_subsequences"
+    __table_args__ = (UniqueConstraint("sequence_id", "name"),)
+    id: Mapped[UUID] = _uuid_pk()
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("eo_workspaces.id", ondelete="CASCADE"))
+    sequence_id: Mapped[UUID] = mapped_column(ForeignKey("eo_sequences.id", ondelete="CASCADE"))
+    name: Mapped[str] = mapped_column(Text)
+    trigger: Mapped[str] = mapped_column(Text)
+    tag: Mapped[str | None] = mapped_column(Text, default=None)
+    ai_tags: Mapped[bool] = mapped_column(Boolean, server_default="false")  # a tag the AI set starts it too (FR-019)
+    phrase: Mapped[str | None] = mapped_column(Text, default=None)
+    continue_on_reply: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    status: Mapped[str] = mapped_column(Text, server_default="active")
+    position: Mapped[int] = mapped_column(SmallInteger, server_default="1")
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class SubsequenceStep(Base):
+    __tablename__ = "eo_subsequence_steps"
+    __table_args__ = (UniqueConstraint("subsequence_id", "step_order"),)
+    id: Mapped[UUID] = _uuid_pk()
+    subsequence_id: Mapped[UUID] = mapped_column(ForeignKey("eo_subsequences.id", ondelete="CASCADE"))
+    step_order: Mapped[int] = mapped_column(SmallInteger)
+    # Step 1: days after the trigger (no reply: after the campaign's last email). Later steps: after the previous one.
+    delay_days: Mapped[int] = mapped_column(SmallInteger, server_default="0")
+    body: Mapped[str] = mapped_column(Text)
+
+
+class SubsequenceRun(Base):
+    """One lead going through one subsequence: at most one per lead (enrollment) and subsequence."""
+
+    __tablename__ = "eo_subsequence_runs"
+    __table_args__ = (UniqueConstraint("subsequence_id", "enrollment_id"), Index("eo_subsequence_runs_due_idx", "status", "next_run_at"))
+    id: Mapped[UUID] = _uuid_pk()
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("eo_workspaces.id", ondelete="CASCADE"))
+    subsequence_id: Mapped[UUID] = mapped_column(ForeignKey("eo_subsequences.id", ondelete="CASCADE"))
+    enrollment_id: Mapped[UUID] = mapped_column(ForeignKey("eo_enrollments.id", ondelete="CASCADE"))
+    lead_id: Mapped[UUID] = mapped_column(ForeignKey("eo_leads.id", ondelete="CASCADE"))
+    trigger_event_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_inbound_events.id", ondelete="SET NULL"), default=None)
+    status: Mapped[str] = mapped_column(Text, server_default="active")
+    stop_reason: Mapped[str | None] = mapped_column(Text, default=None)
+    next_step_order: Mapped[int] = mapped_column(SmallInteger, server_default="1")
+    next_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = _updated()
 
 
@@ -1129,7 +1253,8 @@ class StepRun(Base):
 
     __tablename__ = "eo_step_runs"
     # written: a LinkedIn or Instagram message Coldbrew wrote ahead (a preview), kept so the same text goes out (0041).
-    __table_args__ = (CheckConstraint(_in("status", ("sent", "failed", "skipped", "dry_run", "written")), name="status"),)
+    # bounced: the receiving server refused the recipient for good (0046).
+    __table_args__ = (CheckConstraint(_in("status", ("sent", "failed", "skipped", "dry_run", "written", "bounced")), name="status"),)
     id: Mapped[UUID] = _uuid_pk()
     workspace_id: Mapped[UUID] = _workspace()
     enrollment_id: Mapped[UUID] = mapped_column(ForeignKey("eo_enrollments.id", ondelete="CASCADE"), index=True)
@@ -1143,6 +1268,12 @@ class StepRun(Base):
     body: Mapped[str] = mapped_column(Text, server_default="")
     error: Mapped[str | None] = mapped_column(Text, default=None)
     ran_at: Mapped[datetime] = _created()
+    # Which variant of the step this was (0049; NULL for a step without variants), kept for every attempt so a retry
+    # keeps the lead's variant. A subsequence email has step_id NULL and these two set.
+    variant_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_step_variants.id", ondelete="SET NULL"), default=None)
+    variant: Mapped[str | None] = mapped_column(Text, default=None)
+    subsequence_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_subsequences.id", ondelete="SET NULL"), default=None)
+    subsequence_step: Mapped[int | None] = mapped_column(SmallInteger, default=None)
 
 
 class InboundEvent(Base):
@@ -1151,7 +1282,7 @@ class InboundEvent(Base):
 
     __tablename__ = "eo_inbound_events"
     __table_args__ = (
-        CheckConstraint(_in("type", ("reply", "bounce", "unsubscribe", "auto_reply")), name="type"),
+        CheckConstraint(_in("type", ("reply", "bounce", "unsubscribe", "auto_reply", "deferred")), name="type"),  # deferred: 4.x.x notice (0046)
         UniqueConstraint("sender_account_id", "message_id"),
     )
     id: Mapped[UUID] = _uuid_pk()
@@ -1169,6 +1300,74 @@ class InboundEvent(Base):
     raw: Mapped[dict | None] = mapped_column(JSONB, default=None)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = _created()
+    # The full text (0048, specs/003-master-inbox FR-004): what the lead wrote and the quoted email under it, plain text,
+    # 100 kB at most together. body NULL: recorded before 0048, only the snippet was kept.
+    body: Mapped[str | None] = mapped_column(Text, default=None)
+    quoted: Mapped[str | None] = mapped_column(Text, default=None)
+    has_attachments: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    truncated: Mapped[bool] = mapped_column(Boolean, server_default="false")
+
+
+CONVERSATION_TAGS = ("interested", "not_interested", "neutral", "unsubscribe", "out_of_office")
+TAG_SOURCES = ("auto", "person")
+
+
+class Conversation(Base):
+    """A lead in a campaign, as the Master Inbox sees it (0048, specs/003-master-inbox): its tag (set automatically or by
+    a person, whose tag is never replaced), read, archived and handled. Its messages are the enrollment's step runs and
+    inbound events plus what people sent from the inbox (InboxMessage). Shared by the whole workspace."""
+
+    __tablename__ = "eo_conversations"
+    __table_args__ = (
+        CheckConstraint(f"tag is null or {_in('tag', CONVERSATION_TAGS)}", name="tag"),
+        CheckConstraint(f"tag_source is null or {_in('tag_source', TAG_SOURCES)}", name="tag_source"),
+        UniqueConstraint("enrollment_id"),
+    )
+    id: Mapped[UUID] = _uuid_pk()
+    workspace_id: Mapped[UUID] = _workspace()
+    enrollment_id: Mapped[UUID] = mapped_column(ForeignKey("eo_enrollments.id", ondelete="CASCADE"))
+    lead_id: Mapped[UUID] = mapped_column(ForeignKey("eo_leads.id", ondelete="CASCADE"))
+    sequence_id: Mapped[UUID] = mapped_column(ForeignKey("eo_sequences.id", ondelete="CASCADE"))
+    tag: Mapped[str | None] = mapped_column(Text, default=None)
+    tag_source: Mapped[str | None] = mapped_column(Text, default=None)
+    tag_event_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_inbound_events.id", ondelete="SET NULL"), default=None)
+    tag_set_by: Mapped[UUID | None] = _user_ref()
+    tag_set_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    last_message_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_inbound_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    last_reply_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class InboxMessage(Base):
+    """An answer or forward a person sent from the Master Inbox (0048). Kept apart from eo_step_runs so campaign limits,
+    priority and step counts never see it; it counts toward the mailbox's daily usage."""
+
+    __tablename__ = "eo_inbox_messages"
+    __table_args__ = (CheckConstraint(_in("kind", ("answer", "forward")), name="kind"),)
+    id: Mapped[UUID] = _uuid_pk()
+    workspace_id: Mapped[UUID] = mapped_column(ForeignKey("eo_workspaces.id", ondelete="CASCADE"))
+    conversation_id: Mapped[UUID] = mapped_column(ForeignKey("eo_conversations.id", ondelete="CASCADE"), index=True)
+    kind: Mapped[str] = mapped_column(Text)
+    sender_account_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_sender_accounts.id", ondelete="SET NULL"), default=None)
+    sent_by: Mapped[UUID | None] = _user_ref()
+    from_email: Mapped[str] = mapped_column(Text)
+    to_email: Mapped[str] = mapped_column(Text)
+    subject: Mapped[str] = mapped_column(Text, server_default="")
+    body: Mapped[str] = mapped_column(Text, server_default="")
+    note: Mapped[str] = mapped_column(Text, server_default="")
+    message_id: Mapped[str] = mapped_column(Text, index=True)
+    in_reply_to: Mapped[str | None] = mapped_column(Text, default=None)
+    refs: Mapped[str | None] = mapped_column(Text, default=None)  # the References header, space-separated
+    source_event_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_inbound_events.id", ondelete="SET NULL"), default=None)
+    source_run_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_step_runs.id", ondelete="SET NULL"), default=None)
+    source_message_id: Mapped[UUID | None] = mapped_column(ForeignKey("eo_inbox_messages.id", ondelete="SET NULL"), default=None)
+    listed: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    sent_at: Mapped[datetime] = _created()
 
 
 class WarmupMessage(Base):
@@ -1277,3 +1476,56 @@ class SocialConnect(Base):
     workspace_id: Mapped[UUID] = _workspace()
     provider: Mapped[str] = mapped_column(Text)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# ---------- Security and team (migration 0053, specs/008-security-team) ----------
+
+
+class WebhookEndpoint(Base):
+    """Where a workspace wants its events sent. The signing secret is in Vault (coldbrew/webhook/{id})."""
+
+    __tablename__ = "eo_webhook_endpoints"
+    __table_args__ = (CheckConstraint(_in("status", ("active", "paused")), name="status"),)
+    id: Mapped[UUID] = _uuid_pk()
+    workspace_id: Mapped[UUID] = _workspace()
+    url: Mapped[str] = mapped_column(Text)
+    events: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    status: Mapped[str] = mapped_column(Text, server_default="active")
+    secret_id: Mapped[UUID | None] = mapped_column(default=None)
+    created_by: Mapped[UUID | None] = _user_ref()
+    created_at: Mapped[datetime] = _created()
+    updated_at: Mapped[datetime] = _updated()
+
+
+class WebhookDelivery(Base):
+    """One event for one endpoint: pending until delivered, or failed after its last attempt."""
+
+    __tablename__ = "eo_webhook_deliveries"
+    __table_args__ = (CheckConstraint(_in("status", ("pending", "delivered", "failed")), name="status"),)
+    id: Mapped[UUID] = _uuid_pk()
+    endpoint_id: Mapped[UUID] = mapped_column(ForeignKey("eo_webhook_endpoints.id", ondelete="CASCADE"))
+    workspace_id: Mapped[UUID] = mapped_column()
+    event: Mapped[str] = mapped_column(Text)
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    status: Mapped[str] = mapped_column(Text, server_default="pending")
+    attempts: Mapped[int] = mapped_column(SmallInteger, server_default="0", default=0)
+    next_try_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    last_code: Mapped[int | None] = mapped_column(Integer, default=None)
+    last_error: Mapped[str | None] = mapped_column(Text, default=None)
+    created_at: Mapped[datetime] = _created()
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
+class ApiKey(Base):
+    """A read-only workspace API key. Only its sha256 hash and first 8 characters are kept."""
+
+    __tablename__ = "eo_api_keys"
+    id: Mapped[UUID] = _uuid_pk()
+    workspace_id: Mapped[UUID] = _workspace()
+    name: Mapped[str] = mapped_column(Text)
+    prefix: Mapped[str] = mapped_column(Text)
+    key_hash: Mapped[str] = mapped_column(Text, unique=True)
+    created_by: Mapped[UUID | None] = _user_ref()
+    created_at: Mapped[datetime] = _created()
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)

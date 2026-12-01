@@ -7,8 +7,8 @@ from config import get_settings
 from response_cache import ResponseCache
 from dependencies import get_current_user, limit_prospectors, refuse_inline, require_api_secret
 from routers import (
-    analysis, campaigns, companies, emails, own_settings, examples, exclusions, health, home, icps, improve, jobs, leads, mailboxes, pipeline, posts, products, prompts,
-    quickstart, records, saved_views, senders, sending, settings, social, smart_lists, sources, stakeholders, usage, users, webhooks, workspaces,
+    analysis, analytics, bounces, campaigns, companies, emails, own_settings, examples, exclusions, external, health, home, icps, improve, inbox, jobs, leads, mailboxes, pipeline, posts, products, prompts,
+    quickstart, records, saved_views, security, senders, sending, settings, social, smart_lists, sources, stakeholders, subsequences, unsubscribe, usage, users, webhooks, workspaces,
 )  # fmt: skip
 
 
@@ -20,6 +20,10 @@ api_router = APIRouter(prefix="/api/v1")
 api_router.include_router(health.router)
 # CheapSequencer's webhooks can't sign in: each delivery is checked against its signature instead (routers/webhooks.py).
 api_router.include_router(webhooks.router)
+# A lead unsubscribing never signs in: the API secret only (the frontend's public page forwards it; routers/unsubscribe.py).
+api_router.include_router(unsubscribe.router)
+# A workspace's own tools, with an API key and never a person's sign-in (specs/008-security-team): read only.
+api_router.include_router(external.router)
 # A Prospector only gets Quick Start's LinkedIn option and its own runs (dependencies.limit_prospectors).
 protected = APIRouter(dependencies=[Depends(require_api_secret), Depends(get_current_user), Depends(limit_prospectors), Depends(refuse_inline)])
 protected.include_router(analysis.router)
@@ -52,6 +56,11 @@ protected.include_router(senders.router)
 protected.include_router(campaigns.router)
 protected.include_router(own_settings.router)
 protected.include_router(social.router)
+protected.include_router(bounces.router)  # specs/002-sending-rules: the bounce list
+protected.include_router(inbox.router)  # specs/003-master-inbox: the Master Inbox
+protected.include_router(subsequences.router)  # specs/004-sequence-variants: subsequences
+protected.include_router(analytics.router)  # specs/005-sending-analytics: analytics
+protected.include_router(security.router)  # specs/008-security-team: sessions, team, webhooks, API keys
 api_router.include_router(protected)
 
 

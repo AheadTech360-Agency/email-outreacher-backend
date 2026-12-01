@@ -253,6 +253,9 @@ async def record_reply(session: AsyncSession, enrollment: Enrollment, lead: Lead
         snippet=f"Replied on {name}. Read it there.", folder=channel, received_at=now,
     ).on_conflict_do_nothing())  # fmt: skip
     await session.commit()
+    from services.own_sending import stop_company
+
+    await stop_company(session, lead)  # specs/002-sending-rules US1: campaigns set to stop the rest of the company
     sequence = await session.get(Sequence, enrollment.sequence_id)
     await notify.reply_received(lead, f"{sequence.name} ({name})" if sequence else name)  # never raises; needs the lead's email
 
@@ -395,10 +398,11 @@ async def send_social_due(
                 out.skipped += 1
                 await session.commit()
                 continue
-            session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id, social_account_id=account.id, ran_at=now,
-                                action=step.action, status="failed", body=body, error=exc.message))  # fmt: skip
+            # Earlier failed attempts, counted before this one is added (see own_sending.send_due), plus this one.
             failures = int(await session.scalar(select(func.count()).select_from(StepRun).where(
                 StepRun.enrollment_id == enrollment.id, StepRun.step_id == step.id, StepRun.status == "failed")) or 0) + 1  # fmt: skip
+            session.add(StepRun(workspace_id=enrollment.workspace_id, enrollment_id=enrollment.id, step_id=step.id, social_account_id=account.id, ran_at=now,
+                                action=step.action, status="failed", body=body, error=exc.message))  # fmt: skip
             if failures >= MAX_FAILURES:
                 enrollment.status, enrollment.stop_reason, enrollment.next_run_at = "stopped", "failed", None
             else:

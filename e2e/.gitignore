@@ -1,0 +1,15 @@
+# Harness state: generated settings, certificates, keys, run reports (never commit)
+.state/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Browser suite
+browser/node_modules/
+browser/test-results/
+browser/playwright-report/
+
+# Supabase CLI working files
+supabase/.temp/
+supabase/.branches/

@@ -112,7 +112,7 @@ NOT_ADDED = "This account hasn't been added to Coldbrew. Ask an admin to add you
 
 
 async def get_current_user(
-    authorization: str | None = Header(default=None), users: UserRepo = Depends(get_user_repo)
+    request: Request, authorization: str | None = Header(default=None), users: UserRepo = Depends(get_user_repo)
 ) -> CurrentUser:
     """The signed-in person, from the Supabase access token in `Authorization: Bearer`. Every API
     route except health depends on this. A background job runs as the person who started it."""
@@ -127,6 +127,14 @@ async def get_current_user(
         claims = await verify(token, settings.jwks_url, settings.auth_issuer)
     except AuthError as exc:
         raise HTTPException(status_code=401, detail=exc.message) from exc
+    # A signed-out session is refused on its very next request (specs/008-security-team FR-002): one primary-key
+    # lookup, never cached, since another API process may have just ended it.
+    request.state.session_id, request.state.auth_user_id = claims.session_id, claims.auth_user_id
+    if claims.session_id is not None:
+        from services import sessions
+
+        if await sessions.ended(users.session, claims.session_id):
+            raise HTTPException(status_code=401, detail="You were signed out. Sign in again.")
     cached = _sign_ins.get(claims.auth_user_id)
     if cached and time.monotonic() - cached[0] < SIGN_IN_CACHE_SECONDS:
         return cached[1]
@@ -193,6 +201,17 @@ def require_manager(user: CurrentUser = Depends(get_current_user)) -> CurrentUse
     if user.role in ("admin", "management") or (user.role == "prospector" and current_job.get() is not None):
         return user
     raise HTTPException(status_code=403, detail=MANAGERS_ONLY)
+
+
+SELLERS_ONLY = "Only Sales, Management and admins can do that."
+
+
+def require_seller(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+    """Sales, Management and admins: answering, tagging, forwarding, archiving and unsubscribing in the sending
+    dashboard's Master Inbox (specs/003-master-inbox FR-017). Removing from the blacklist is require_manager."""
+    if user.role in ("sales", "management", "admin"):
+        return user
+    raise HTTPException(status_code=403, detail=SELLERS_ONLY)
 
 
 def require_runner(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
@@ -499,3 +518,22 @@ async def get_optional_scorer() -> AsyncIterator[CompanyScorer | None]:
     finally:
         if scorer:
             await scorer.aclose()
+
+
+# ---------- Workspace API keys (specs/008-security-team research R3) ----------
+
+
+async def require_api_key(authorization: str | None = Header(default=None), session: AsyncSession = Depends(get_session)):
+    """A live workspace API key in `Authorization: Bearer cbk_…`, within its rate. Never a person's sign-in: the external
+    router uses only this, and the protected router never accepts a key."""
+    from services import api_keys
+
+    scheme, _, key = (authorization or "").partition(" ")
+    if scheme.lower() != "bearer" or not key.startswith(api_keys.PREFIX):
+        raise HTTPException(status_code=401, detail="Send a workspace API key: Authorization: Bearer cbk_…")
+    row = await api_keys.find(session, key)
+    if row is None:
+        raise HTTPException(status_code=401, detail="That API key isn't valid, or it was revoked.")
+    if not api_keys.LIMIT.allow(row.id, time.monotonic()):
+        raise HTTPException(status_code=429, detail="Too many requests with this key. Try again in a minute.")
+    return row

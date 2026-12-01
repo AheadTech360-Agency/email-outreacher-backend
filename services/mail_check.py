@@ -13,6 +13,8 @@ import socket
 import ssl
 from dataclasses import dataclass
 
+from config import get_settings
+
 TIMEOUT_SECONDS = 15
 
 
@@ -37,7 +39,10 @@ class CheckResult:
 
 
 def public_host(host: str) -> str | None:
-    """Why the host can't be used, or None when every address it resolves to is public."""
+    """Why the host can't be used, or None when every address it resolves to is public. The E2E harness's own mail
+    server is the one exception, by exact name and only when ENVIRONMENT=e2e (config.Settings.mail_host_allow)."""
+    if host.strip().lower() in get_settings().mail_host_allow:
+        return None
     try:
         infos = socket.getaddrinfo(host, None)
     except (socket.gaierror, UnicodeError):

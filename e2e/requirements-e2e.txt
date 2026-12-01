@@ -1,0 +1,10 @@
+# The harness and the backend E2E suite run the backend's own code, so they need its dependencies.
+-r ../email-outreacher-backend-master/requirements-dev.txt
+
+# Test CA and certificates for GreenMail (research R5). Same version the backend already gets through pyjwt[crypto].
+cryptography==50.0.2
+# A stuck mail wait fails the test instead of hanging the run.
+pytest-timeout==2.4.0
+# The SMTP gate (harness/smtp_gate.py, specs/002-sending-rules research R14): refuses chosen recipients at send time,
+# relays everything else to GreenMail. Harness only; never used by the apps.
+aiosmtpd==1.4.6

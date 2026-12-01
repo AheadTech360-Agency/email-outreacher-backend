@@ -8,12 +8,14 @@ Management and admins.
 Nothing here sends an email: "Test" only signs in (services/mail_check.py).
 """
 
+import re
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import Field, field_validator
+from pydantic import ConfigDict, Field, field_validator
+from pydantic.alias_generators import to_camel
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,7 +23,7 @@ from database import get_session
 from dependencies import get_current_user, require_manager, require_workspace_id
 from models import Enrollment, Persona, SenderAccount, SenderUsage
 from schemas import ApiModel
-from services import mail_check, own_settings, warmup
+from services import analytics, mail_check, own_settings, warmup
 from services.auth import CurrentUser
 from services.vault import Vault, secret_name
 
@@ -41,6 +43,18 @@ def get_mail_checker():
 
 
 # ---------- Shapes ----------
+
+
+def _camel(name: str) -> str:
+    """camelCase that keeps a unit after a number lower case (received_7d → received7d, as the dashboard reads it;
+    pydantic's to_camel gives received7D)."""
+    return re.sub(r"(\d)([A-Z])", lambda m: m[1] + m[2].lower(), to_camel(name))
+
+
+class OutModel(ApiModel):
+    """Sender responses: ApiModel with _camel."""
+
+    model_config = ConfigDict(alias_generator=_camel, populate_by_name=True, from_attributes=True)
 
 
 class SenderIn(ApiModel):
@@ -64,6 +78,8 @@ class SenderIn(ApiModel):
     # Which pool a new mailbox joins (sending: campaigns; warming: the email warmer). Moved later with /pool.
     pool: Literal["sending", "warming"] = "sending"
     warmup_daily_target: int = Field(default=10, ge=1, le=100)
+    # specs/007-warm-while-sending: a sending mailbox that keeps warming. Adding: None means off; editing: None keeps it.
+    warm_while_sending: bool | None = None
     warmup_reply_percent: int = Field(default=30, ge=0, le=100)
 
     @field_validator("from_email", "smtp_username", "imap_username", "smtp_host", "imap_host")
@@ -77,7 +93,7 @@ class SenderIn(ApiModel):
         return None if isinstance(value, str) and not value.strip() else value
 
 
-class SenderOut(ApiModel):
+class SenderOut(OutModel):
     id: UUID
     label: str
     from_name: str
@@ -113,10 +129,33 @@ class SenderOut(ApiModel):
     warmup_inbox_rate_7d: float | None = None
     warmup_rescued_7d: int = 0
     warmup_replied_7d: int = 0
+    # Labels a campaign can choose its mailboxes by (specs/002-sending-rules US6).
+    tags: list[str] = []
+    # specs/006-mailbox-panel: the sending pool's daily limit reached today; a warming mailbox's verdict
+    full_today: bool = False
+    warm_while_sending: bool = False
+    warmup_status: Literal["too_early", "needs_review", "ramping", "ready"] | None = None
 
 
 class SenderStatusIn(ApiModel):
     paused: bool
+
+
+TAG = re.compile(r"^[a-z0-9 _-]{1,32}$")
+
+
+class TagsIn(ApiModel):
+    tags: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("tags")
+    @classmethod
+    def clean(cls, value: list[str]) -> list[str]:
+        tags = sorted({" ".join(t.strip().lower().split()) for t in value if t.strip()})
+        if bad := [t for t in tags if not TAG.match(t)]:
+            raise ValueError(f"A tag is up to 32 letters, digits, spaces, - or _: {', '.join(bad)} isn't.")
+        if len(tags) > 10:
+            raise ValueError("A mailbox can have at most 10 tags.")
+        return tags
 
 
 class PoolIn(ApiModel):
@@ -193,8 +232,12 @@ async def _outs(session: AsyncSession, rows: list[SenderAccount]) -> list[Sender
     def warm_fields(r: SenderAccount) -> dict:
         w = warm.get(r.id, {})
         landed = w.get("inbox_7d", 0) + w.get("spam_7d", 0)
-        return {"pool": r.pool, "warmup_daily_target": r.warmup_daily_target, "warmup_reply_percent": r.warmup_reply_percent,
-                "warmup_started_at": r.warmup_started_at, "warmup_target_today": warmup.target_today(r, now, ws_settings) if r.pool == "warming" else 0,
+        warms = r.pool == "warming" or (r.pool == "sending" and r.warm_while_sending)
+        target = warmup.target_today(r, now, ws_settings) if warms else 0
+        status = analytics.warmup_status(received=w.get("received_7d", 0), inbox=w.get("inbox_7d", 0), spam=w.get("spam_7d", 0),
+                                         target_today=target, daily_target=r.warmup_daily_target) if warms else None  # fmt: skip
+        return {"warmup_status": status, "warm_while_sending": r.warm_while_sending, "pool": r.pool, "warmup_daily_target": r.warmup_daily_target, "warmup_reply_percent": r.warmup_reply_percent,
+                "warmup_started_at": r.warmup_started_at, "warmup_target_today": target,
                 "warmup_sent_today": w.get("sent_today", 0), "warmup_received_7d": w.get("received_7d", 0),
                 "warmup_inbox_rate_7d": round(w["inbox_7d"] / landed, 3) if landed else None,
                 "warmup_rescued_7d": w.get("rescued_7d", 0), "warmup_replied_7d": w.get("replied_7d", 0)}  # fmt: skip
@@ -207,7 +250,9 @@ async def _outs(session: AsyncSession, rows: list[SenderAccount]) -> list[Sender
             smtp_username=r.smtp_username, smtp_password_set=r.smtp_secret_id is not None, imap_host=r.imap_host,
             imap_port=r.imap_port, imap_security=r.imap_security, imap_username=r.imap_username,
             imap_password_set=r.imap_secret_id is not None, daily_limit=r.daily_limit, sent_today=int(sent.get(r.id, 0)),
+            full_today=r.pool == "sending" and int(sent.get(r.id, 0)) >= r.daily_limit,
             status=r.status, last_checked_at=r.last_checked_at, last_error=r.last_error, created_at=r.created_at,
+            tags=list(r.tags or []),
         )
         for r in rows
     ]  # fmt: skip
@@ -217,9 +262,159 @@ async def _outs(session: AsyncSession, rows: list[SenderAccount]) -> list[Sender
 
 
 @router.get("/senders", response_model=list[SenderOut])
-async def list_senders(workspace_id: UUID = Depends(require_workspace_id), session: AsyncSession = Depends(get_session)):
-    rows = list(await session.scalars(select(SenderAccount).where(SenderAccount.workspace_id == workspace_id).order_by(SenderAccount.from_email)))
+async def list_senders(tag: str | None = None, workspace_id: UUID = Depends(require_workspace_id), session: AsyncSession = Depends(get_session)):
+    """The workspace's mailboxes; with `tag`, only those carrying it."""
+    query = select(SenderAccount).where(SenderAccount.workspace_id == workspace_id)
+    if tag and tag.strip():
+        query = query.where(SenderAccount.tags.any(" ".join(tag.strip().lower().split())))
+    rows = list(await session.scalars(query.order_by(SenderAccount.from_email)))
     return await _outs(session, rows)
+
+
+# ---------- Mailbox panel (specs/006-mailbox-panel contracts/api.md) ----------
+
+
+class PanelMailbox(OutModel):
+    id: UUID
+    from_email: str
+    from_name: str | None
+    provider: str | None
+    label: str | None
+    pool: str
+    status: str
+    tags: list[str]
+    last_checked_at: datetime | None
+    last_error: str | None
+
+
+class PanelActivityDay(OutModel):
+    day: str
+    sent: int
+    bounced: int
+
+
+class PanelActivity(OutModel):
+    today: int
+    yesterday: int
+    last7: int
+    last30: int
+    daily: list[PanelActivityDay]
+
+
+class PanelOutcomes(OutModel):
+    sent: int
+    bounced: int
+    contacted: int
+    first_contacts: int
+    replied: int
+    interested: int
+    out_of_office: int
+    unsubscribed: int
+
+
+class PanelFailure(OutModel):
+    at: datetime
+    campaign_id: UUID | None
+    campaign_name: str | None
+    lead_name: str | None
+    lead_email: str | None
+    error: str
+
+
+class PanelFailures(OutModel):
+    count_30d: int
+    recent: list[PanelFailure]
+
+
+class PanelCampaign(OutModel):
+    id: UUID
+    name: str
+    status: str
+    sent_30d: int
+    waiting: int
+
+
+class PanelWarmupDay(OutModel):
+    day: str
+    sent: int
+    received: int
+
+
+class PanelWarmupFailure(OutModel):
+    at: datetime
+    error: str
+
+
+class PanelWarmup(OutModel):
+    sent_today: int
+    target_today: int
+    daily_target: int
+    days_left: int
+    received_7d: int
+    inbox_7d: int
+    spam_7d: int
+    rescued_7d: int
+    replied_7d: int
+    status: Literal["too_early", "needs_review", "ramping", "ready"]
+    failures_30d: int
+    last_failure: PanelWarmupFailure | None
+    daily: list[PanelWarmupDay]
+
+
+class MailboxPanel(OutModel):
+    mailbox: PanelMailbox
+    capacity: dict
+    activity: PanelActivity
+    outcomes: PanelOutcomes
+    failures: PanelFailures
+    campaigns: list[PanelCampaign]
+    warmup: PanelWarmup | None
+
+
+class Capacity(OutModel):
+    day: str
+    connected: int
+    total: int
+    sent_today: int
+    limit: int
+    left: int
+    cap: int | None
+    warmup_sent_today: int = 0
+    warmup_target: int = 0
+
+
+@router.get("/senders/capacity", response_model=Capacity)
+async def sending_capacity(workspace_id: UUID = Depends(require_workspace_id), session: AsyncSession = Depends(get_session)):
+    """The sending pool's room today, for the summary above the list (FR-006)."""
+    return await analytics.capacity(session, workspace_id, datetime.now(UTC))
+
+
+@router.get("/senders/{account_id}/panel", response_model=MailboxPanel)
+async def mailbox_panel(account_id: UUID, workspace_id: UUID = Depends(require_workspace_id), session: AsyncSession = Depends(get_session)):
+    """Everything one mailbox's side panel shows, for every role (FR-001). 404 for another workspace's mailbox."""
+    view = await analytics.mailbox_view(session, workspace_id, account_id, datetime.now(UTC))
+    if view is None:
+        raise HTTPException(404, "Mailbox not found.")
+    return view
+
+
+@router.get("/sender-tags", response_model=list[str])
+async def sender_tags(workspace_id: UUID = Depends(require_workspace_id), session: AsyncSession = Depends(get_session)):
+    """Every tag the workspace's mailboxes carry, for choosing a campaign's mailboxes."""
+    rows = await session.scalars(select(func.unnest(SenderAccount.tags)).where(SenderAccount.workspace_id == workspace_id).distinct())
+    return sorted(set(rows))
+
+
+@router.patch("/senders/{account_id}/tags", response_model=SenderOut)
+async def set_tags(account_id: UUID, body: TagsIn, workspace_id: UUID = Depends(require_workspace_id),
+                   _user: CurrentUser = Depends(require_manager), session: AsyncSession = Depends(get_session)):  # fmt: skip
+    """A mailbox's tags. A campaign that picks its mailboxes by tag gets this one for leads enrolled from now on; leads
+    already on a mailbox keep it for their whole thread."""
+    row = await _account(session, workspace_id, account_id, lock=True)
+    row.tags = list(body.tags)
+    await session.commit()
+    await session.refresh(row)
+    return (await _outs(session, [row]))[0]
 
 
 @router.post("/senders", response_model=SenderOut, status_code=201)
@@ -244,7 +439,8 @@ async def add_sender(
         from_email=address, provider=body.provider, smtp_host=body.smtp_host.lower(), smtp_port=body.smtp_port,
         smtp_security=body.smtp_security, smtp_username=body.smtp_username, daily_limit=body.daily_limit, created_by=user.id,
         pool=body.pool, warmup_daily_target=body.warmup_daily_target, warmup_reply_percent=body.warmup_reply_percent,
-        warmup_started_at=datetime.now(UTC) if body.pool == "warming" else None,
+        warm_while_sending=bool(body.warm_while_sending),
+        warmup_started_at=datetime.now(UTC) if body.pool == "warming" or (body.pool == "sending" and body.warm_while_sending) else None,
         imap_host=body.imap_host.lower() if has_imap else None, imap_port=body.imap_port if has_imap else None,
         imap_security=body.imap_security if has_imap else None, imap_username=body.imap_username if has_imap else None,
     )  # fmt: skip
@@ -282,6 +478,8 @@ async def edit_sender(
     row.label, row.from_name, row.from_email, row.provider = body.label.strip(), body.from_name.strip(), address, body.provider
     row.persona_id, row.daily_limit = body.persona_id, body.daily_limit
     row.warmup_daily_target, row.warmup_reply_percent = body.warmup_daily_target, body.warmup_reply_percent  # its pool moves with /pool
+    if body.warm_while_sending is not None:  # left out: unchanged (an older client never turns it off)
+        _set_warm_while_sending(row, body.warm_while_sending)
     row.smtp_host, row.smtp_port, row.smtp_security, row.smtp_username = body.smtp_host.lower(), body.smtp_port, body.smtp_security, body.smtp_username
     if body.smtp_password:
         row.smtp_secret_id = await vault.put(row.smtp_secret_id, body.smtp_password, secret_name(row.id, "smtp"), f"SMTP password for {address}")
@@ -296,6 +494,35 @@ async def edit_sender(
         # New details haven't been tried yet. A paused account stays paused.
         row.status = "paused" if row.status == "paused" else "untested"
         row.last_error = None
+    await session.commit()
+    await session.refresh(row)
+    return (await _outs(session, [row]))[0]
+
+
+def _set_warm_while_sending(row: SenderAccount, on: bool) -> None:
+    """Turning it on starts the warm-up ramp, unless the mailbox has one already (it warmed before: it keeps its ramp)."""
+    row.warm_while_sending = on
+    if on and row.warmup_started_at is None:
+        row.warmup_started_at = datetime.now(UTC)
+
+
+class WarmWhileSendingIn(ApiModel):
+    on: bool
+
+
+@router.patch("/senders/{account_id}/warm-while-sending", response_model=SenderOut)
+async def warm_while_sending(
+    account_id: UUID,
+    body: WarmWhileSendingIn,
+    workspace_id: UUID = Depends(require_workspace_id),
+    _user: CurrentUser = Depends(require_manager),
+    session: AsyncSession = Depends(get_session),
+):
+    """Keep a sending mailbox warming while it sends (specs/007-warm-while-sending FR-001, FR-002). Off by default."""
+    row = await _account(session, workspace_id, account_id, lock=True)
+    if row.pool != "sending":
+        raise HTTPException(409, "A warming mailbox warms anyway. This switch is for sending mailboxes.")
+    _set_warm_while_sending(row, body.on)
     await session.commit()
     await session.refresh(row)
     return (await _outs(session, [row]))[0]
@@ -336,7 +563,9 @@ async def move_pool(
         if busy:
             raise HTTPException(409, f"{busy} campaign {'lead is' if busy == 1 else 'leads are'} part-way through with this mailbox, and their "
                                      "follow-ups must come from it. Let them finish, or stop them, then move it.")  # fmt: skip
-        row.warmup_started_at = datetime.now(UTC)
+        # The ramp starts over unless it was already warming while sending (specs/007-warm-while-sending research R3).
+        if not (row.warm_while_sending and row.warmup_started_at is not None):
+            row.warmup_started_at = datetime.now(UTC)
     row.pool = body.pool
     await session.commit()
     await session.refresh(row)

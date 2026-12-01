@@ -35,7 +35,9 @@ def _protected_routes() -> list[tuple[str, str]]:
         if not path.startswith("/api/v1"):
             continue
         path = path.removeprefix("/api/v1")
-        if path.startswith(("/health", "/webhooks")):
+        # No person's sign-in on purpose: health, webhooks and unsubscribe (specs/002-sending-rules US3), and the external
+        # API, which takes only a workspace API key (specs/008-security-team).
+        if path.startswith(("/health", "/webhooks", "/unsubscribe", "/external")):
             continue
         out += [(m.upper(), path) for m in operations if m.upper() not in ("HEAD", "OPTIONS")]
     return sorted(set(out))

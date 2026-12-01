@@ -4,8 +4,9 @@ some. That history is what makes mail providers trust a new mailbox. services/ow
 
 Safety, as with campaigns:
 - Nothing is sent unless OWN_WARMUP_LIVE is on; until then each warm-up email is only logged ("dry run").
-- Only mailboxes in the warming pool take part, only ones whose connection test passed, and only with at least one
-  other such mailbox in the workspace (they only ever email each other).
+- Only mailboxes in the warming pool take part, plus sending mailboxes with "keep warming while sending" on
+  (specs/007-warm-while-sending), only ones whose connection test passed, and only with at least one other such mailbox
+  in the workspace (they only ever email each other).
 - Every warm-up email carries the X-Coldbrew-Warmup header, so the campaign reply reader never mistakes it for a reply.
 """
 
@@ -22,7 +23,7 @@ from email.utils import formataddr, make_msgid
 from typing import Any, Callable
 from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import SenderAccount, WarmupMessage
@@ -99,6 +100,19 @@ def build(sender: SenderAccount, to: SenderAccount, subject: str, body: str, in_
     return msg, message_id
 
 
+# ---------- Who takes part (specs/007-warm-while-sending research R1) ----------
+
+
+def takes_part(account) -> bool:
+    """A connected mailbox in the warming pool, or in the sending pool with "keep warming while sending" on."""
+    return account.status == "ok" and (account.pool == "warming" or (account.pool == "sending" and bool(account.warm_while_sending)))
+
+
+# The same rule for queries.
+TAKES_PART = and_(SenderAccount.status == "ok",
+                  or_(SenderAccount.pool == "warming", and_(SenderAccount.pool == "sending", SenderAccount.warm_while_sending.is_(True))))  # fmt: skip
+
+
 # ---------- How many, and when ----------
 
 
@@ -162,7 +176,7 @@ async def warm_send(
     rng = rng or random.Random()
     out = WarmSummary()
     vault = Vault(session)
-    accounts = list(await session.scalars(select(SenderAccount).where(SenderAccount.pool == "warming", SenderAccount.status == "ok")))
+    accounts = list(await session.scalars(select(SenderAccount).where(TAKES_PART)))
     settings = await load_all(session)
     by_ws: dict[UUID, list[SenderAccount]] = {}
     for a in accounts:
@@ -302,8 +316,7 @@ async def warm_engage(
     if not live:
         return out
     vault = Vault(session)
-    accounts = list(await session.scalars(select(SenderAccount).where(SenderAccount.pool == "warming", SenderAccount.status == "ok",
-                                                                      SenderAccount.imap_host.is_not(None))))  # fmt: skip
+    accounts = list(await session.scalars(select(SenderAccount).where(TAKES_PART, SenderAccount.imap_host.is_not(None))))
     settings = await load_all(session)
     for account in accounts:
         s = settings.get(account.workspace_id, DEFAULTS)

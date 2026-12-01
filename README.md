@@ -197,6 +197,9 @@ tests/
 
 ## Deploy (Railway)
 
+Turning Coldbrew's own sending on in production: follow `../specs/009-go-live/runbook.md` (order, checks, kill switch,
+rollback), and run `python scripts/golive_check.py` first. It is read-only and prints no secret.
+
 Three services in one Railway project. The two Coldbrew ones are deployed from this repo; each takes its
 start command from its own config file (service → Settings → Config-as-code → path). `.python-version`
 pins Python 3.14 (Railway has no prebuilt 3.15 yet; the tests pass on both).
