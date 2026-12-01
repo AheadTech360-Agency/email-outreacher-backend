@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from services.identity import shared_domain
 from services.website import normalize_domain
 
 BRAVE_URL = "https://api.search.brave.com/res/v1/web/search"
@@ -77,11 +78,15 @@ class BraveSearch:
     async def aclose(self) -> None:
         await self._client.aclose()
 
-    async def search(self, query: str, limit: int = 10) -> list[Hit]:
+    async def search(self, query: str, limit: int = 10, page: int = 0, country: str = "us") -> list[Hit]:
+        """One results page. `page` 0 is the first (Brave pages by `offset`, up to 9); `country` "ALL" isn't biased to
+        any country (finding companies anywhere), "us" is for finding a known US company's own pages."""
+        params: dict[str, Any] = {"q": query, "count": min(20, max(1, limit)), "country": country, "search_lang": "en"}
+        if page:
+            params["offset"] = page
         async with self._lock:
             try:
-                r = await self._client.get(BRAVE_URL, params={"q": query, "count": min(20, max(1, limit)), "country": "us",
-                                                              "search_lang": "en"})  # fmt: skip
+                r = await self._client.get(BRAVE_URL, params=params)
             except httpx.HTTPError as exc:
                 raise SearchError(f"Couldn't reach Brave Search: {exc.__class__.__name__}") from exc
             finally:
@@ -247,6 +252,54 @@ def pick_profiles(company: str, hits: list[Hit], limit: int) -> list[str]:
                 out.append(url)
         if len(out) >= limit:
             break
+    return out
+
+
+@dataclass(frozen=True)
+class WebCompany:
+    """A company found by a web search: its own website's domain and the name its page goes by."""
+
+    name: str
+    domain: str
+    title: str
+
+
+# A result that is a list of companies or a directory page, not a company: its title says so.
+LISTICLE = re.compile(r"\b(?:top|best)\s+\d+\b|\b\d+\s+(?:best|top)\b|\bnear me\b|\bdirectory\b|\blist of\b", re.I)
+NOT_A_PAGE = ("/category/", "/categories/", "/tag/", "/tags/", "/blog/", "/directory", "/search", "/listing", "/best-", "/top-")
+
+
+def _name_from_title(title: str, host: str) -> str:
+    """The company's name from its page title ("Next Graphics | Screen Printing", "Screen Printing - Next Graphics"):
+    the part that is the domain's name, else the first part, else the domain itself."""
+    label = _name_label(host)
+    parts = [p.strip() for p in re.split(r"\s+[|\-\u2013\u2014:\u00b7\u00bb]\s+|\s*[|\u2013\u2014\u00b7\u00bb]\s*", title) if p.strip()]
+    for part in parts:
+        joined = "".join(re.findall(r"[a-z0-9]+", part.lower()))
+        if joined and len(label) >= 3 and (joined == label or joined.startswith(label) or label.startswith(joined)):
+            return part[:80]
+    if parts and len(parts[0]) <= 60:
+        return parts[0]
+    return _registered(host)[0].replace("-", " ").title()
+
+
+def companies_from_hits(hits: list[Hit]) -> list[WebCompany]:
+    """The businesses' own websites among search results (any country): not a directory, a social network or a
+    platform's sub-site, not a list of companies, one per domain. The name is read from the page title; whether it is
+    the kind of company wanted is for verifying to say."""
+    out: list[WebCompany] = []
+    seen: set[str] = set()
+    for h in hits:
+        host = _host(h.url)
+        if not host or "." not in host or any(bad in host for bad in NOT_A_WEBSITE) or shared_domain(host):
+            continue
+        if any(seg in urlparse(h.url).path.lower() for seg in NOT_A_PAGE) or LISTICLE.search(h.title):
+            continue
+        domain = normalize_domain(".".join(_registered(host)))
+        if not domain or domain in seen:
+            continue
+        seen.add(domain)
+        out.append(WebCompany(_name_from_title(h.title, host), domain, h.title))
     return out
 
 

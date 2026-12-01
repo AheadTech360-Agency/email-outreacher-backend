@@ -29,6 +29,7 @@ class World:
         self.contacted: set = set()  # people already emailed
         self.write_ages: list[int] = []  # the post age limit each write was sent
         self.briefs: list[dict] = []  # what each analysis was sent
+        self.research_bodies: list[dict] = []  # what each verify call was sent
         for name in ("Ink Co", "Tee Shop", "Big Box"):
             c = SimpleNamespace(id=uuid4(), name=name, domain=None, status="found", status_reason=None, score=None, researched_at=None)
             self.companies[c.id] = c
@@ -38,7 +39,11 @@ class World:
         run.job_ids = [*run.job_ids, uuid4()]
         if path == "/pipeline/find":
             return True, {"googleMaps": {"found": 20, "added": 3, "error": None, "companyIds": [str(c) for c in self.companies]}}, None
+        if path == "/pipeline/find-web":
+            return True, {"found": 20, "added": 3, "duplicates": 17, "searches": 4, "error": None, "notes": [],
+                          "companyIds": [str(c) for c in self.companies]}, None  # fmt: skip
         if path == "/pipeline/research":
+            self.research_bodies.append(body)
             for cid in body["companyIds"]:
                 c = next(c for c in self.companies.values() if str(c.id) == cid)
                 c.researched_at, c.status = "now", ("not_fit" if c.name == "Big Box" else "qualified")
@@ -94,8 +99,8 @@ class Repo:
     def __init__(self, world: World) -> None:
         self.w = world
 
-    async def new_companies(self, workspace_id, icp_id, limit):
-        return [c.id for c in self.w.companies.values() if c.researched_at is None][:limit]
+    async def new_companies(self, workspace_id, icp_id, limit, exclude=None, source="google_maps"):
+        return [c.id for c in self.w.companies.values() if c.researched_at is None and c.id not in (exclude or [])][:limit]
 
     async def existing_companies(self, workspace_id, icp_id, smart_list_id, limit):
         return [c.id for c in self.w.companies.values()][:limit]
@@ -437,3 +442,216 @@ def test_a_prospectors_google_run_ends_with_the_analysis_they_are_allowed(world,
     assert "/posts/fetch" not in world.calls and run.progress["posts"]["state"] == "skipped"
     assert "/emails/generate" not in world.calls and world.calls[-1] == "/pipeline/briefs"
     assert world.briefs[0]["reads"] == ["website"] and world.briefs[0]["writes"] == ["company"]
+
+
+def _big_box_first(world) -> None:
+    world.companies = dict(sorted(world.companies.items(), key=lambda kv: kv[1].name != "Big Box"))
+
+
+def _big_box_to_approve(world, monkeypatch) -> None:
+    """Big Box scores under the threshold: it waits for a person instead of qualifying or being rejected."""
+    real_job = world.job
+
+    async def research_to_review(session, run, path, body, label):
+        out = await real_job(session, run, path, body, label)
+        if path == "/pipeline/research":
+            for c in world.companies.values():
+                if c.name == "Big Box":
+                    c.status = "review"
+        return out
+
+    monkeypatch.setattr(quickstart, "_job", research_to_review)
+
+
+def test_too_few_qualify_so_more_are_verified(world) -> None:
+    """Minimum verified companies (2026-11-26): 2 to verify, at least 2 qualified. Big Box isn't a fit, so one more
+    unverified company of the ICP is verified, and no more than that."""
+    _big_box_first(world)
+    run = new_run(companies=2, min_verified=2)
+    run_all(run, world)
+    names = [world.companies[i].name for i in run.company_ids]
+    assert names == ["Big Box", "Ink Co", "Tee Shop"]
+    assert world.calls.count("/pipeline/research") == 2
+    assert run.progress["research"]["note"].startswith("2 qualified, 1 not a fit")
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_companies_waiting_for_approval_dont_stop_the_minimum(world, monkeypatch) -> None:
+    """The bug (2026-11-26): 52 qualified and 48 under the approval threshold, minimum 100: the run waited for the 48 and
+    never verified more. Those waiting don't count as verified, so more are verified first; once the minimum is met the
+    ones still waiting don't hold the run up."""
+    _big_box_first(world)
+    _big_box_to_approve(world, monkeypatch)
+    run = new_run(companies=2, min_verified=2)
+    run_all(run, world)
+    assert run.status == "running" and run.step == "done"  # advance() marks it done; it never waited
+    assert [world.companies[i].name for i in run.company_ids] == ["Big Box", "Ink Co", "Tee Shop"]
+    assert run.progress["research"]["state"] == "done"
+    assert "The minimum of 2 is met" in run.progress["research"]["note"] and "1 to approve" in run.progress["research"]["note"]
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_short_of_the_minimum_with_nothing_left_it_waits_for_the_approvals(world, monkeypatch) -> None:
+    """Minimum 3 but only Ink and Tee qualify and Big Box waits: nothing is left to verify, so the run waits for the
+    approval that could get it to 3."""
+    _big_box_to_approve(world, monkeypatch)
+    run = new_run(companies=3, min_verified=3)
+    run_all(run, world)
+    assert run.status == "waiting" and "approve or reject 1 company" in run.detail
+    assert "1 more needed for the minimum of 3" in run.progress["research"]["note"]
+
+
+def test_the_minimum_takes_more_from_every_unverified_company_of_the_icp(world) -> None:
+    """Not only what this search added: a company an earlier search found counts too (as the first pick does)."""
+    _big_box_first(world)
+    older = SimpleNamespace(id=uuid4(), name="Old Find", domain=None, status="found", status_reason=None, score=None, researched_at=None)
+    world.companies[older.id] = older
+    run = new_run(companies=2, min_verified=3)
+    run_all(run, world)
+    assert older.id in run.company_ids and len(run.company_ids) == 4
+
+
+def test_a_prospectors_minimum_never_takes_companies_their_search_didnt_add(world, monkeypatch) -> None:
+    _big_box_first(world)
+    tee = next(c for c in world.companies.values() if c.name == "Tee Shop")
+    real_job = world.job
+
+    async def tee_was_found_before(session, run, path, body, label):
+        out = await real_job(session, run, path, body, label)
+        if path == "/pipeline/find":
+            out[1]["googleMaps"]["companyIds"] = [i for i in out[1]["googleMaps"]["companyIds"] if i != str(tee.id)]
+        return out
+
+    monkeypatch.setattr(quickstart, "_job", tee_was_found_before)
+    run = new_run(prospector=True, companies=2, min_verified=2)
+    run_all(run, world)
+    assert tee.id not in run.company_ids and len(run.company_ids) == 2 and world.calls.count("/pipeline/research") == 1
+    assert "Every company that could be verified was, 1 short of 2" in run.progress["research"]["note"]
+
+
+def test_no_minimum_verifies_only_the_companies_asked_for(world) -> None:
+    _big_box_first(world)
+    run = new_run(companies=2)
+    run_all(run, world)
+    assert len(run.company_ids) == 2
+
+
+def test_the_minimum_is_at_most_the_companies_and_only_for_google_maps() -> None:
+    from pydantic import ValidationError
+
+    from schemas import QuickstartIn
+
+    base = {"icpId": str(uuid4()), "companies": 100, "spendLimitUsd": 5}
+    assert QuickstartIn.model_validate(base | {"minVerified": 100}).min_verified == 100
+    with pytest.raises(ValidationError, match="can't be more than"):
+        QuickstartIn.model_validate(base | {"minVerified": 101})
+    assert QuickstartIn.model_validate(base | {"minVerified": 50, "source": "linkedin"}).min_verified is None
+    assert QuickstartIn.model_validate(base | {"companies": 2000, "minVerified": 1500}).companies == 2000
+
+
+def _sites_list_an_email(world) -> None:
+    for c in world.companies.values():
+        c.research = {"contacts": {"email": f"orders@{c.name.split()[0].lower()}.com"}}
+
+
+def test_with_the_linkedin_switch_off_the_only_contact_is_the_email_on_the_website(world) -> None:
+    """2026-11-27: a Google Maps run with the LinkedIn switch off uses no Apify at all: verifying skips Instagram,
+    nobody is looked up on LinkedIn, no posts are read, and the contact is the email the website lists."""
+    _sites_list_an_email(world)
+    run = new_run(linkedin_people=False, posts_per_lead=0)
+    run_all(run, world)
+    assert "/pipeline/stakeholders" not in world.calls and "/posts/fetch" not in world.calls and "/pipeline/people-web" not in world.calls
+    assert world.research_bodies and all(b["apify"] is False for b in world.research_bodies)
+    assert run.progress["people"]["note"] == "2 companies reached by the email on their website"
+    assert run.progress["posts"]["state"] == "skipped" and "websites only" in run.progress["posts"]["note"]
+    assert run.progress["leads"]["note"] == "2 leads: 2 valid emails, 0 risky"
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_even_if_posts_were_asked_for_the_switch_off_reads_none(world) -> None:
+    _sites_list_an_email(world)
+    run = new_run(linkedin_people=False, posts_per_lead=5)
+    run_all(run, world)
+    assert "/posts/fetch" not in world.calls
+
+
+def test_with_the_switch_on_nothing_changes(world) -> None:
+    run = new_run(linkedin_people=True)
+    run_all(run, world)
+    assert "/pipeline/stakeholders" in world.calls and "/posts/fetch" in world.calls
+    assert all("apify" not in b for b in world.research_bodies)
+
+
+def test_no_website_email_and_no_linkedin_means_no_leads(world) -> None:
+    run = new_run(linkedin_people=False, posts_per_lead=0)
+    run_all(run, world)
+    assert run.detail == "None of the qualified companies' websites lists an email, so there's no one to write to."
+    assert "/emails/generate" not in world.calls
+
+
+def test_the_web_option_finds_companies_with_searches_and_uses_no_apify(world) -> None:
+    _sites_list_an_email(world)
+    run = new_run(source="web", posts_per_lead=0, places=[])
+    run_all(run, world)
+    assert world.calls[0] == "/pipeline/find-web"
+    assert "/pipeline/find" not in world.calls and "/pipeline/stakeholders" not in world.calls and "/posts/fetch" not in world.calls
+    assert world.research_bodies and all(b["apify"] is False for b in world.research_bodies)
+    assert run.progress["find"]["note"].startswith("20 found on the web, 3 new")
+    assert run.progress["people"]["note"] == "2 companies reached by the email on their website"
+    assert quickstart.steps_for(run.settings) == ["find", "research", "people", "leads", "posts", "write"]
+    assert run.detail.startswith("Done: 2 drafts")
+
+
+def test_a_web_run_tops_up_to_the_minimum_from_its_own_source(world) -> None:
+    _sites_list_an_email(world)
+    _big_box_first(world)
+    run = new_run(source="web", posts_per_lead=0, companies=2, min_verified=2)
+    run_all(run, world)
+    assert [world.companies[i].name for i in run.company_ids] == ["Big Box", "Ink Co", "Tee Shop"]
+
+
+def test_a_prospectors_web_run_ends_with_the_analysis(world) -> None:
+    _sites_list_an_email(world)
+    run = new_run(source="web", prospector=True, posts_per_lead=0, analysis_reads=["website"], analysis_writes=["company"])
+    run_all(run, world)
+    assert world.calls[-1] == "/pipeline/briefs" and "/emails/generate" not in world.calls
+
+
+def test_a_rejected_claude_key_fails_the_write_step_instead_of_finishing_done(world, monkeypatch) -> None:
+    """2026-11-27: Claude rejected the key, all 20 emails failed, and the run finished "Done: 0 drafts". It now stops at
+    Write emails as failed, so Resume tries the same people again once the key is fixed."""
+    real_job = world.job
+    broken = {"on": True}
+
+    async def key_rejected(session, run, path, body, label):
+        if path == "/emails/generate" and broken["on"]:
+            run.job_ids = [*run.job_ids, uuid4()]
+            return True, {"results": [{"status": "failed", "reason": "Claude rejected the API key. Check ANTHROPIC_API_KEY."} for _ in body["leadIds"]]}, None
+        return await real_job(session, run, path, body, label)
+
+    monkeypatch.setattr(quickstart, "_job", key_rejected)
+    run = new_run()
+    run_all(run, world)
+    assert run.status == "failed" and run.step == "write" and not world.emails
+    assert run.detail == "Write emails failed: Claude rejected the API key. Check ANTHROPIC_API_KEY."
+    assert "_written" not in run.progress  # nobody is marked as tried: the same people are written again
+    # The key is fixed and the run is resumed (what routers/quickstart.resume_run does to a failed run).
+    broken["on"] = False
+    run.status, run.detail = "running", None
+    run_all(run, world)
+    assert len(world.emails) == 2 and run.detail.startswith("Done: 2 drafts")
+
+
+def test_a_person_with_a_problem_of_their_own_does_not_fail_the_run(world, monkeypatch) -> None:
+    real_job = world.job
+
+    async def no_hooks(session, run, path, body, label):
+        if path == "/emails/generate":
+            run.job_ids = [*run.job_ids, uuid4()]
+            return True, {"results": [{"status": "failed", "reason": "No posts to write from."} for _ in body["leadIds"]]}, None
+        return await real_job(session, run, path, body, label)
+
+    monkeypatch.setattr(quickstart, "_job", no_hooks)
+    run = new_run()
+    run_all(run, world)
+    assert run.status == "running" and run.detail.startswith("Done: 0 drafts") and "No posts to write from." in run.progress["write"]["note"]

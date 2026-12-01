@@ -71,6 +71,8 @@ from schemas import (
     LinkedInFindResult,
     PeopleWebIn,
     PeopleWebResult,
+    WebFindIn,
+    WebFindResult,
     WebSearchIn,
     BriefsIn,
     WebSearchResult,
@@ -84,7 +86,10 @@ from services.apify import (
     elsewhere, employee_from_profile,
 )  # fmt: skip
 from services.briefs import BriefWriter
-from services.websearch import GOOGLE_SEARCH_ACTOR, BraveSearch, GoogleSearch, Searched, pick_facebook, pick_instagram, pick_profiles, pick_website, quoted
+from services.websearch import (
+    GOOGLE_SEARCH_ACTOR, BraveSearch, GoogleSearch, Searched, SearchError, companies_from_hits, pick_facebook, pick_instagram, pick_profiles,
+    pick_website, quoted,
+)  # fmt: skip
 from services.apollo import SENIORITIES, ApolloClient, ApolloError
 from services.claude import cost_usd
 from services.google_places import CENTER_COST_USD, SEARCH_COST_USD, PlacesClient, PlacesError, shared_domain
@@ -159,7 +164,7 @@ async def page_companies(
     return CompaniesPageOut(
         items=[PipelineCompanyRowOut.model_validate(c).model_copy(update={"people_count": people.get(c.id, 0)}) for c in rows],
         total=total, limit=limit, offset=offset, counts={"all": sum(counts.values()), **counts},
-        sources=await companies.sources(workspace_id, f),
+        sources=await companies.sources(workspace_id, f), icp_counts=await companies.icp_counts(workspace_id, f),
     )  # fmt: skip
 
 
@@ -413,7 +418,7 @@ async def research(
         sources = set(profile.verification_sources if profile else VERIFICATION_SOURCES)
         with reader.jina_off("jina" not in sources):
             summary = await research_companies(
-                group, icp, profile_dict, reader, apify if "instagram" in sources else None,
+                group, icp, profile_dict, reader, apify if body.apify and "instagram" in sources else None,
                 scorer if "score" in sources else None, approval["company_threshold"], spec,
                 max_pages=limits["research_max_pages"], max_seconds=limits["research_max_seconds"],
                 read_website="website" in sources, auto_approve=approval["company_auto_approve"],
@@ -655,6 +660,80 @@ async def find_on_linkedin(
         ids += new
         dupes += d
     return LinkedInFindResult(added=len(ids), duplicates=dupes, company_ids=ids, cost_usd=round(cost, 4) or None, notes=notes)
+
+
+MAX_WEB_PAGES = 5  # pages of 20 results a search term in a place may use (Brave allows 10)
+
+
+@router.post("/find-web", response_model=WebFindResult, dependencies=[Depends(require_manager)])
+async def find_on_the_web(
+    body: WebFindIn,
+    workspace_id: UUID = Depends(require_workspace_id),
+    lead_intel: LeadIntelRepo = Depends(get_lead_intel_repo),
+    companies: CompanyRepo = Depends(get_company_repo),
+    calls: ProviderCallRepo = Depends(get_provider_call_repo),
+    brave: BraveSearch | None = Depends(get_optional_brave),
+) -> WebFindResult:
+    """Companies web searches (Brave) find for the ICP: each search term in each place, a page at a time, anywhere in the
+    world. Only a business's own website is kept (not a directory, a social network or a list of companies), one per
+    domain; the ones already here are left as they are. Free up to Brave's monthly allowance, counted like the others'
+    searches, and `max_searches` is the most this run uses. Nothing here uses Apify."""
+    if brave is None:
+        raise HTTPException(status_code=503, detail="BRAVE_API_KEY is not set")
+    await _workspace(companies, workspace_id)
+    await _icp(lead_intel, body.icp_id)
+    terms = [t.strip() for t in body.search_terms if t.strip()]
+    places = [p.strip() for p in body.places if p.strip()] or [""]
+    queries = [f"{t} {p}".strip() for t in terms for p in places]
+    allowance = get_settings().brave_monthly_searches
+    free = max(0, allowance - await calls.used_this_month("brave"))
+    budget = min(body.max_searches, free)
+    notes: list[str] = []
+    if not budget:
+        return WebFindResult(found=0, added=0, duplicates=0, error=f"This month's {allowance:,} free web searches are used up.")
+    if budget < body.max_searches:
+        notes.append(f"Only {budget} of this month's {allowance:,} free web searches were left, so that is all this run used.")
+    known = await companies.known_keys(workspace_id)
+    fresh: list[Any] = []
+    seen: set[str] = set()
+    found = dupes = searches = 0
+    dry: set[str] = set()
+    stop = False
+    # One page of every search before the next page of any: each term and place gets results early on.
+    for page in range(MAX_WEB_PAGES):
+        for q in queries:
+            if q in dry:
+                continue
+            if searches >= budget or len(fresh) >= body.max_companies:
+                stop = True
+                break
+            await report("Searching the web", searches, budget)
+            try:
+                hits = await brave.search(q, 20, page=page, country="ALL")
+            except SearchError as exc:
+                notes.append(exc.message.split(" Choose Google")[0])
+                stop = True
+                break
+            searches += 1
+            if not hits:
+                dry.add(q)
+                continue
+            for c in companies_from_hits(hits):
+                if c.domain in seen:
+                    continue
+                seen.add(c.domain)
+                found += 1
+                if ("domain", c.domain) in known:
+                    dupes += 1
+                elif len(fresh) < body.max_companies:
+                    fresh.append(c)
+        if stop or len(dry) == len(queries):
+            break
+    if searches:
+        await calls.record(workspace_id, "brave", "web/search", "succeeded", credits=searches, action="Find companies on the web")
+    ids, more_dupes = await companies.add_web(workspace_id, body.icp_id, fresh)
+    error = notes[-1] if notes and not searches else None
+    return WebFindResult(found=found, added=len(ids), duplicates=dupes + more_dupes, company_ids=ids, searches=searches, error=error, notes=notes)
 
 
 def web_searcher(engine: str, brave: BraveSearch | None, apify: ApifyClient | None) -> tuple[Any, str | None]:

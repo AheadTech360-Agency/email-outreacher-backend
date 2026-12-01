@@ -129,6 +129,14 @@ class FakeRuns:
     async def briefs(self, company_ids, workspace_id=None):
         return []
 
+    company_rows: list = []
+
+    async def run_company_rows(self, workspace_id, ids):
+        return self.company_rows
+
+    async def people_counts(self, ids):
+        return {c.id: 2 for c in self.company_rows}
+
     async def save(self, run):
         pass
 
@@ -339,3 +347,80 @@ def test_permissions_are_kept_once_each_and_need_a_search_and_something_to_write
     for bad in ({"search": []}, {"analysis_writes": []}, {"posts": ["tiktok"]}):
         with pytest.raises(ValidationError):
             ProspectorPermissions(**bad)
+
+
+def test_a_run_lists_its_companies_for_the_table_and_the_csv(world) -> None:
+    c = world.client
+    company = SimpleNamespace(
+        id=uuid4(), name="Ink Co", domain="ink.example", website_url="", status="qualified", status_reason=None, score=88,
+        score_detail={"summary": "Prints shirts"}, city="Austin", state="TX", phone="(512) 555-0100", linkedin_url=None,
+        instagram_url="https://instagram.com/ink", facebook_url=None, twitter_url=None, researched_at=datetime.now(UTC),
+        created_at=datetime.now(UTC), source="google_maps",
+    )  # fmt: skip
+    world.runs.company_rows = [company]
+    rows = c.get(f"/api/v1/quickstart/runs/{world.mine.id}/companies", headers=H)
+    assert rows.status_code == 200, rows.text
+    (row,) = rows.json()
+    assert row["name"] == "Ink Co" and row["website"] == "https://ink.example" and row["summary"] == "Prints shirts" and row["people"] == 2
+    assert "source" not in row  # a Prospector's pages never say where a company was found
+    assert c.get(f"/api/v1/quickstart/runs/{world.theirs.id}/companies", headers=H).status_code == 404
+
+
+def test_a_google_maps_run_can_verify_more_than_a_hundred_companies(world) -> None:
+    """It was refused above 100 (2026-11-26): the search can find a thousand and the run works through them."""
+    as_role("management")
+    big = _start(world.client, source="google_maps", places=["Austin"], companies=500, minVerified=300, googleRequests=100, spendLimitUsd=100)
+    assert big.status_code == 201, big.text
+    settings = world.runs.created[-1].settings
+    assert settings["companies"] == 500 and settings["min_verified"] == 300
+
+
+def test_the_linkedin_switch_and_the_web_option_set_the_rest_of_the_run_to_websites_only() -> None:
+    from schemas import QuickstartIn
+
+    base = {"icpId": str(uuid4()), "companies": 10, "spendLimitUsd": 5, "postsPerLead": 5}
+    assert QuickstartIn.model_validate(base).linkedin_people is True  # on by default: nothing changes
+    assert QuickstartIn.model_validate(base).posts_per_lead == 5
+    off = QuickstartIn.model_validate(base | {"linkedinPeople": False})
+    assert (off.linkedin_people, off.posts_per_lead) == (False, 0)
+    web = QuickstartIn.model_validate(base | {"source": "web"})
+    assert (web.linkedin_people, web.posts_per_lead) == (True, 0)
+    # Only a Google Maps run has the switch.
+    assert QuickstartIn.model_validate(base | {"source": "linkedin", "linkedinPeople": False}).linkedin_people is True
+    assert QuickstartIn.model_validate(base | {"source": "web", "minVerified": 5}).min_verified == 5
+
+
+def test_websites_only_runs_cost_only_claudes_score_and_analysis() -> None:
+    from routers.quickstart import worst_case
+    from schemas import QuickstartIn
+
+    base = {"icpId": str(uuid4()), "companies": 100, "spendLimitUsd": 5, "googleRequests": 40}
+    full = worst_case(QuickstartIn.model_validate(base | {"source": "google_maps"}))
+    off = worst_case(QuickstartIn.model_validate(base | {"source": "google_maps", "linkedinPeople": False}))
+    web = worst_case(QuickstartIn.model_validate(base | {"source": "web"}))
+    assert web == 0.3 and off == round(40 * 0.035 + 0.3, 4)  # Google Maps' own requests are still paid; the searches of the web option are free
+    assert full > off > web
+
+
+def test_a_prospector_can_start_the_web_option_only_if_an_admin_allows_it(world) -> None:
+    c = world.client
+    world.me.permissions = {"search": ["linkedin"]}
+    assert _start(c, source="web", places=[]).status_code == 403
+    world.me.permissions = {"search": ["web"], "analysis_reads": ["website"]}
+    ok = _start(c, source="web", places=[], googleRequests=10, companies=50, minVerified=20)
+    assert ok.status_code == 201, ok.text
+    s = world.runs.created[-1].settings
+    assert (s["source"], s["prospector"], s["min_verified"], s["posts_per_lead"]) == ("web", True, 20, 0)
+    assert s["web_search"] == "brave" and s["analysis_reads"] == ["website"]
+    assert _start(c, source="web", places=[], searchTerms=[]).status_code == 422  # needs a search term
+    # The cap counts it: the most it could cost, Claude's score and the analysis only.
+    assert _start(c, source="web", places=[], companies=2000, spendLimitUsd=2.5).status_code == 422
+
+
+def test_the_web_option_runs_for_every_role_and_the_linkedin_switch_off_is_kept(world) -> None:
+    as_role("management")
+    assert _start(world.client, source="web", places=[], googleRequests=10).status_code == 201
+    assert world.runs.created[-1].settings["source"] == "web"
+    assert _start(world.client, source="google_maps", places=["Austin"], linkedinPeople=False).status_code == 201
+    s = world.runs.created[-1].settings
+    assert (s["linkedin_people"], s["posts_per_lead"]) == (False, 0)
