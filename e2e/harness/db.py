@@ -74,6 +74,7 @@ async def _reset() -> None:
             if tables:
                 await conn.execute(text("truncate " + ", ".join(f'outreach."{t}"' for t in tables) + " restart identity cascade"))
             await conn.execute(text("delete from vault.secrets where name like 'coldbrew/sender/%'"))
+            await conn.execute(text("delete from vault.secrets where name like 'coldbrew/webhook/%'"))  # specs/008-security-team
             for table in ("identity_keys", "field_metadata", "businesses", "icps"):
                 await conn.execute(text(f'truncate public."{table}" cascade'))
     finally:

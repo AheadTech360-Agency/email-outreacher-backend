@@ -102,17 +102,20 @@ async def database_checks(settings) -> list[Result]:
             if current is not None or not out:
                 out.append(Result("Migrations", "PASS" if current == head else "FAIL",
                                   f"at {current} (head)" if current == head else f"at {current}, expected {head}: run alembic upgrade head"))  # fmt: skip
-            for name, sql, why in (
-                ("Sessions readable", "select 1 from auth.sessions limit 1",
-                 "grant the database user select and delete on auth.sessions (sign-out of other sessions needs it)"),
-                ("Vault", "select count(*) from vault.decrypted_secrets where false", "enable Supabase Vault (mailbox passwords and webhook secrets)"),
-            ):  # fmt: skip
-                try:
-                    await conn.execute(text(sql))
-                    out.append(Result(name, "PASS", "reachable"))
-                except Exception as exc:  # noqa: BLE001
-                    await conn.rollback()
-                    out.append(Result(name, "FAIL", f"{exc.__class__.__name__}: {why}"))
+            try:
+                await conn.execute(text("select 1 from auth.sessions limit 1"))
+                out.append(Result("Sessions readable", "PASS", "reachable"))
+            except Exception as exc:  # noqa: BLE001
+                await conn.rollback()
+                out.append(Result("Sessions readable", "FAIL", f"{exc.__class__.__name__}: grant the database user select and delete on "
+                                                               "auth.sessions (sign-out of other sessions needs it)"))  # fmt: skip
+            from services.vault import reachable  # the only module that touches Vault
+
+            if await reachable(conn):
+                out.append(Result("Vault", "PASS", "reachable"))
+            else:
+                await conn.rollback()
+                out.append(Result("Vault", "FAIL", "not reachable: enable Supabase Vault (mailbox passwords and webhook secrets)"))
             try:
                 rows = (await conn.execute(text(f"""
                     select w.name,

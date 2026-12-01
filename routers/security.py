@@ -17,7 +17,7 @@ from models import ApiKey, WebhookDelivery, WebhookEndpoint
 from schemas import ApiModel
 from services import api_keys, sessions, webhooks_out
 from services.auth import CurrentUser
-from services.vault import Vault, webhook_secret_name
+from services.vault import WEBHOOK_PREFIX, Vault, webhook_secret_name
 
 router = APIRouter(tags=["security"])
 
@@ -196,7 +196,7 @@ async def test_webhook(endpoint_id: UUID, workspace_id: UUID = Depends(require_w
 async def delete_webhook(endpoint_id: UUID, workspace_id: UUID = Depends(require_workspace_id), _admin: CurrentUser = Depends(require_admin),
                          session: AsyncSession = Depends(get_session)) -> Response:  # fmt: skip
     row = await _endpoint(session, workspace_id, endpoint_id)
-    await Vault(session).delete(row.secret_id)
+    await Vault(session).delete(row.secret_id, WEBHOOK_PREFIX)
     await session.delete(row)
     await session.commit()
     return Response(status_code=204)

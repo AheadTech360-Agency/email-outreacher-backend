@@ -105,5 +105,8 @@ def test_paused_rotated_and_deleted(api, fresh, clock, hooks) -> None:
     run_hooks(clock.advance(minutes=1))
     (req,) = hooks.requests
     assert _verifies(new_secret, req) and not _verifies(made["secret"], req)
+    secret_id = query("select secret_id from outreach.eo_webhook_endpoints")[0]["secret_id"]
     assert admin.delete(f"/webhooks/{made['id']}").status_code == 204
     assert ok(admin.get("/webhooks")) == []
+    # Its signing secret is gone from Vault too.
+    assert query("select count(*) as n from vault.secrets where id = :id", id=secret_id)[0]["n"] == 0

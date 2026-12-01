@@ -50,11 +50,14 @@ class Vault:
             return None
         return await self.session.scalar(text("select decrypted_secret from vault.decrypted_secrets where id = :id"), {"id": secret_id})
 
-    async def delete(self, secret_id: UUID | None) -> None:
-        """Only a Coldbrew sender secret, by its id and name prefix: never anyone else's."""
+    async def delete(self, secret_id: UUID | None, prefix: str = PREFIX) -> None:
+        """Only one of Coldbrew's own secrets (a sender's, or with WEBHOOK_PREFIX a webhook's), by its id and name prefix:
+        never anyone else's."""
+        if prefix not in (PREFIX, WEBHOOK_PREFIX):
+            raise ValueError("Not one of Coldbrew's secret prefixes.")
         if secret_id is not None:
             await self.session.execute(
-                text("delete from vault.secrets where id = :id and name like :prefix"), {"id": secret_id, "prefix": f"{PREFIX}/%"}
+                text("delete from vault.secrets where id = :id and name like :prefix"), {"id": secret_id, "prefix": f"{prefix}/%"}
             )
 
     async def put(self, current: UUID | None, secret: str, name: str, description: str = "") -> UUID:
@@ -63,3 +66,12 @@ class Vault:
             return await self.create(secret, name, description)
         await self.update(current, secret)
         return current
+
+
+async def reachable(conn) -> bool:
+    """Whether Vault answers on this connection or session (the go-live check, scripts/golive_check.py): reads nothing."""
+    try:
+        await conn.execute(text("select count(*) from vault.decrypted_secrets where false"))
+        return True
+    except Exception:  # noqa: BLE001 - any refusal means "not reachable"
+        return False
