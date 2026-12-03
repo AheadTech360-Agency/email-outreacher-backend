@@ -224,6 +224,31 @@ class FakeIcpCampaigns:
         self.forgotten: list[UUID] = []
         self.sending_count = 0  # emails queued or sent for the ICP
         self.detached: list[UUID] = []
+        # Coldbrew's own campaign per ICP (specs/010-coldbrew-own-sending): name and status, in every workspace.
+        self.own: dict[UUID, dict] = {}
+        self.own_fails = False
+
+    async def own_sync(self, icp: dict) -> str | None:
+        if self.own_fails:
+            raise RuntimeError("database down")
+        row, enabled = self.own.get(icp["id"]), icp.get("enabled", True)
+        if row is None:
+            if not enabled:
+                return None
+            self.own[icp["id"]] = {"name": icp["name"], "status": "draft"}
+            return f'Campaign "{icp["name"]}" is ready in Sending, with its four emails. It starts when its first lead is queued.'
+        row["name"] = icp["name"]
+        if not enabled and row["status"] == "active":
+            row["status"] = "paused"
+            return f'Its campaign "{icp["name"]}" was paused.'
+        if enabled and row["status"] in ("paused", "archived"):
+            row["status"] = "draft"
+            return f'Its campaign "{icp["name"]}" is back, as a draft. It starts when a lead is queued.'
+        return f'Its campaign is "{icp["name"]}".'
+
+    async def own_archive(self, icp_id: UUID) -> None:
+        if icp_id in self.own:
+            self.own[icp_id]["status"] = "archived"
 
     async def all(self) -> dict[UUID, str]:
         return dict(self.rows)

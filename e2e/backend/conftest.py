@@ -144,7 +144,11 @@ def execute(sql: str, **params) -> None:
 
 
 def lead_id(key: str) -> str:
-    spec = fixtures.LEADS[key]
+    spec = fixtures.LEADS.get(key)
+    if spec is None:  # a lead a test added (add_leads): its first name is its key
+        rows = query("select id from outreach.eo_leads where first_name = :k", k=key)
+        assert rows, f"added lead {key} not found"
+        return str(rows[0]["id"])
     if spec.email:
         rows = query("select id from outreach.eo_leads where lower(email) = :e", e=spec.email)
     else:
@@ -577,3 +581,63 @@ def client_with_token(token: str, workspace_id: str) -> httpx.Client:
 def key_client(key: str) -> httpx.Client:
     """What an outside tool does: the API with a workspace API key (the dashboard's proxy adds the server secret)."""
     return httpx.Client(base_url=API, timeout=60, headers={"Authorization": f"Bearer {key}", "X-Coldbrew-Secret": os.environ["API_SECRET"]})
+
+
+# ---------- Coldbrew's flow on its own sending (specs/010-coldbrew-own-sending) ----------
+
+
+def icp_campaign(icp_id: str) -> dict:
+    """The ICP's own campaign row (eo_sequences), with its steps' delays and bodies."""
+    [row] = query("select * from outreach.eo_sequences where lead_intel_icp_id = :i", i=icp_id)
+    row["steps"] = query("select step_order, delay_days, thread_mode, body from outreach.eo_sequence_steps "
+                         "where sequence_id = :s order by step_order", s=row["id"])  # fmt: skip
+    return row
+
+
+def all_day(campaign_id) -> None:
+    """Every day, all day, in UTC: an ICP campaign is made with the default window (weekdays, New York office hours)."""
+    import json
+
+    execute("update outreach.eo_sequences set schedule = cast(:s as jsonb) where id = :c", s=json.dumps(ALL_DAY), c=str(campaign_id))
+
+
+def first_email_ids(keys: list[str]) -> list[str]:
+    return [str(query("select id from outreach.eo_emails where lead_id = :l and step = 1", l=lead_id(k))[0]["id"]) for k in keys]
+
+
+def queue_leads(api: httpx.Client, keys: list[str], **body) -> dict:
+    """What Queue on the Drafts page does: POST /jobs for /sending/queue with the leads' approved first emails. The
+    harness has no Celery worker, so the job runs here, exactly as the worker runs it (background.run_job). Returns the
+    queue's answer."""
+    from background import run_job
+
+    job = ok(api.post("/jobs", json={"path": "/sending/queue", "body": {"emailIds": first_email_ids(keys)} | body}))
+    asyncio.run(run_job(uuid(job["id"])))
+    done = ok(api.get(f"/jobs/{job['id']}"))
+    assert done["status"] == "done", done
+    return done["result"]
+
+
+def first_email(key: str) -> dict:
+    return query("select * from outreach.eo_emails where lead_id = :l and step = 1", l=lead_id(key))[0]
+
+
+def send_events(key: str) -> list[str]:
+    """The lead's timeline (eo_send_events) from Coldbrew's own sending, oldest first."""
+    return [r["type"] for r in query("select type from outreach.eo_send_events where lead_id = :l and provider = 'coldbrew' "
+                                     "order by occurred_at, received_at", l=lead_id(key))]  # fmt: skip
+
+
+def add_leads(keys_and_emails: list[tuple[str, str]]) -> None:
+    """Extra approved leads in the seed ICP (first name = key), each with an approved first email."""
+    import uuid as uuid_module
+
+    ws = query("select id from outreach.eo_workspaces where name = :n", n=fixtures.WORKSPACE_NAME)[0]["id"]
+    icp = query("select lead_intel_icp_id from outreach.eo_leads where workspace_id = :w and lead_intel_icp_id is not null limit 1", w=ws)[0]
+    for key, address in keys_and_emails:
+        lid = str(uuid_module.uuid4())
+        execute("insert into outreach.eo_leads (id, workspace_id, lead_intel_icp_id, first_name, last_name, email, title, company, domain, "
+                "origin, status) values (:id, :w, :i, :f, 'Test', :e, 'Owner', :c, :d, 'manual', 'approved')",
+                id=lid, w=ws, i=icp["lead_intel_icp_id"], f=key, e=address, c=f"{key} Clinic", d=f"{key}-clinic.test")  # fmt: skip
+        execute("insert into outreach.eo_emails (workspace_id, lead_id, step, subject, body, status, approved_at, confidence) "
+                "values (:w, :l, 1, :s, :b, 'approved', now(), 90)", w=ws, l=lid, s=f"Quick idea for {key}", b=f"Hi {key}, first email.")

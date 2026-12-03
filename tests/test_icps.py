@@ -119,20 +119,19 @@ def test_create_icp_with_lead_intel_fields(client, writer) -> None:
     assert row["created_by"] is not None and row["min_followers"] == 100
 
 
-def test_creating_an_icp_sets_up_its_campaign(client, writer) -> None:
-    from dependencies import get_optional_sequencer
-    from main import app
-    from services.sending import SendingError
-
-    class Down:
-        async def campaigns(self):
-            raise SendingError("Couldn't reach CheapSequencer: ConnectError")
-
-    app.dependency_overrides[get_optional_sequencer] = lambda: Down()
+def test_creating_an_icp_sets_up_its_own_campaign(client, writer, no_real_sending) -> None:
+    """Coldbrew's own campaign is made at once (specs/010-coldbrew-own-sending US2); CheapSequencer isn't called."""
     created = client.post("/api/v1/icps", json=NEW_ICP)
-    # The ICP is still made; the campaign problem is reported, not raised.
+    assert created.status_code == 201, created.text
+    assert created.json()["campaignNote"].startswith('Campaign "Sign shops" is ready in Sending')
+    assert [r["name"] for r in no_real_sending.own.values()] == ["Sign shops"]
+
+
+def test_a_campaign_problem_never_undoes_the_icp(client, writer, no_real_sending) -> None:
+    no_real_sending.own_fails = True
+    created = client.post("/api/v1/icps", json=NEW_ICP)
     assert created.status_code == 201 and len(writer.added) == 1
-    assert created.json()["campaignNote"].startswith("Campaign not set up: Couldn't reach CheapSequencer")
+    assert created.json()["campaignNote"] == "Campaign not set up: RuntimeError. It's made on the next sending pass."
 
 
 def test_create_icp_validation(client, writer) -> None:
@@ -153,100 +152,49 @@ def test_create_icp_needs_created_by(client, writer, monkeypatch) -> None:
 # ---------- Archiving and deleting ----------
 
 
-class Campaigns:
-    """CheapSequencer's campaigns and enrollments, faked."""
-
-    def __init__(self, enrolled=()):
-        self.list = [{"id": "c1", "name": "Coldbrew: Med spas", "status": "draft", "steps": []}]
-        self.enrolled = [{"status": s} for s in enrolled]
-        self.archived, self.copied = [], []
-
-    async def campaigns(self):
-        return [c for c in self.list if c["id"] not in self.archived]
-
-    async def enrollments(self, campaign_id):
-        return self.enrolled
-
-    async def campaign(self, campaign_id):
-        return next(c for c in self.list if c["id"] == campaign_id), "etag"
-
-    async def archive(self, campaign_id, etag, key):
-        self.archived.append(campaign_id)
-
-    async def duplicate(self, campaign_id, key):
-        copy = {"id": "c2", "name": "copy", "status": "draft"}
-        self.list.append(copy)
-        self.copied.append(campaign_id)
-        return copy
-
-    async def rename(self, campaign_id, name, etag, key):
-        next(c for c in self.list if c["id"] == campaign_id)["name"] = name
-
-    async def configure_new_campaign(self, campaign_id, name, cap, sending_days, etag, key):
-        row = next(c for c in self.list if c["id"] == campaign_id)
-        row.update(name=name, daily_send_cap=cap, sending_days=sending_days)
-
-    async def set_daily_cap(self, campaign_id, cap, etag, key):
-        next(c for c in self.list if c["id"] == campaign_id)["daily_send_cap"] = cap
-
-
 @pytest.fixture
-def sequencer(no_real_sending):
-    from dependencies import get_optional_sequencer
-    from main import app
-
-    fake = Campaigns()
-    no_real_sending.rows[ICP_ID] = "c1"
-    app.dependency_overrides[get_optional_sequencer] = lambda: fake
-    return fake
+def campaign(no_real_sending):
+    """The ICP's own campaign (specs/010-coldbrew-own-sending), sending."""
+    no_real_sending.own[ICP_ID] = {"name": "Med spas", "status": "active"}
+    return no_real_sending.own[ICP_ID]
 
 
-def test_archiving_turns_the_icp_off_and_archives_its_empty_campaign(client, writer, sequencer, no_real_sending) -> None:
-    sequencer.enrolled = [{"status": "completed"}, {"status": "replied"}]
+def test_archiving_turns_the_icp_off_and_pauses_its_campaign(client, writer, campaign) -> None:
     r = client.post(f"/api/v1/icps/{ICP_ID}/archive")
     assert r.status_code == 200, r.text
-    assert writer.updated == [(ICP_ID, {"enabled": False})] and sequencer.archived == ["c1"]
-    assert ICP_ID not in no_real_sending.rows and "was archived" in r.json()["campaignNote"]
+    assert writer.updated == [(ICP_ID, {"enabled": False})] and campaign["status"] == "paused"
+    assert r.json()["campaignNote"] == 'Its campaign "Med spas" was paused.'
 
 
-def test_archiving_waits_while_leads_are_mid_sequence(client, writer, sequencer) -> None:
-    sequencer.enrolled = [{"status": "active"}, {"status": "active"}, {"status": "completed"}]
-    r = client.post(f"/api/v1/icps/{ICP_ID}/archive")
-    assert r.status_code == 409 and r.json()["detail"].startswith('2 leads are still in "Coldbrew: Med spas"')
-    assert writer.updated == [] and sequencer.archived == []
-
-
-def test_restoring_turns_it_on_and_gives_it_a_new_campaign(client, writer, sequencer, no_real_sending) -> None:
-    no_real_sending.rows.clear()
-    sequencer.list.append({"id": "t", "name": "Coldbrew: Other", "status": "draft"})
-    sequencer.list[0]["status"] = "archived"
+def test_restoring_turns_it_on_with_its_campaign_as_a_draft(client, writer, campaign) -> None:
+    campaign["status"] = "paused"
     r = client.post(f"/api/v1/icps/{ICP_ID}/restore")
     assert r.status_code == 200, r.text
-    assert writer.updated == [(ICP_ID, {"enabled": True})] and sequencer.copied == ["t"]
-    assert no_real_sending.rows == {ICP_ID: "c2"} and "created" in r.json()["campaignNote"]
+    assert writer.updated == [(ICP_ID, {"enabled": True})] and campaign["status"] == "draft"
+    assert "is back, as a draft" in r.json()["campaignNote"]
 
 
-def test_deleting_an_unused_icp(client, writer, sequencer, no_real_sending) -> None:
+def test_deleting_an_unused_icp(client, writer, campaign, no_real_sending) -> None:
     assert client.delete(f"/api/v1/icps/{ICP_ID}").status_code == 204
-    assert writer.deleted == [ICP_ID] and sequencer.archived == ["c1"] and no_real_sending.forgotten == [ICP_ID]
+    assert writer.deleted == [ICP_ID] and campaign["status"] == "archived" and no_real_sending.forgotten == [ICP_ID]
 
 
-def test_an_icp_with_lead_intel_businesses_is_not_deleted(client, writer, sequencer, no_real_sending) -> None:
+def test_an_icp_with_lead_intel_businesses_is_not_deleted(client, writer, campaign, no_real_sending) -> None:
     writer.businesses = 12
     r = client.delete(f"/api/v1/icps/{ICP_ID}")
     assert r.status_code == 409
     assert r.json()["detail"] == "Med spas has 12 Lead Intel businesses in it, so it can't be deleted. Archive it instead."
-    assert writer.deleted == [] and sequencer.archived == [] and no_real_sending.detached == []
+    assert writer.deleted == [] and campaign["status"] == "active" and no_real_sending.detached == []
 
 
-def test_an_icp_with_emails_out_is_not_deleted(client, writer, sequencer, no_real_sending) -> None:
+def test_an_icp_with_emails_out_is_not_deleted(client, writer, campaign, no_real_sending) -> None:
     no_real_sending.sending_count = 4
     r = client.delete(f"/api/v1/icps/{ICP_ID}")
     assert r.status_code == 409 and r.json()["detail"].startswith("4 emails for Med spas are queued or sent")
-    assert writer.deleted == [] and sequencer.archived == []
+    assert writer.deleted == [] and campaign["status"] == "active"
 
 
-def test_deleting_an_icp_keeps_its_companies_with_no_icp(client, writer, sequencer, no_real_sending) -> None:
+def test_deleting_an_icp_keeps_its_companies_with_no_icp(client, writer, campaign, no_real_sending) -> None:
     """Companies and people under it in Coldbrew don't stop the delete: they're kept, under "No ICP"."""
     no_real_sending.in_use = {"leads": 3, "companies": 40}
     assert client.delete(f"/api/v1/icps/{ICP_ID}").status_code == 204

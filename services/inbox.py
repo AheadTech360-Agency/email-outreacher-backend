@@ -668,6 +668,9 @@ async def unsubscribe(session: AsyncSession, workspace_id: UUID, conversation_id
         .where(Enrollment.workspace_id == workspace_id, Enrollment.lead_id == lead_id, Enrollment.status.in_(("active", "paused")))
         .values(status="stopped", stop_reason="unsubscribed", next_run_at=None)
     )  # fmt: skip
+    from services import mirror
+
+    await mirror.stopped(session, x.conversation.enrollment_id, "unsubscribe", f"inbox:{conversation_id}")  # the lead's Coldbrew email
     await session.commit()
     row = await set_tag(session, workspace_id, conversation_id, user_id, "unsubscribe")
     return {"conversation": row, "stopped": int(result.rowcount or 0), "added": added}

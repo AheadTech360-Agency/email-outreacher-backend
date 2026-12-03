@@ -41,12 +41,16 @@ async def unsubscribe(token: str, session: AsyncSession = Depends(get_session)) 
     if enrollment is None or lead is None:
         raise HTTPException(404, INVALID)
 
+    now = datetime.now(UTC)
     await session.execute(insert(InboundEvent).values(
         workspace_id=enrollment.workspace_id, sender_account_id=enrollment.sender_account_id, enrollment_id=enrollment.id,
         lead_id=lead.id, type="unsubscribe", message_id=f"<unsubscribe-{enrollment.id}@coldbrew.local>",
         from_email=(lead.email or "").lower(), subject="Unsubscribed with the link in an email", snippet="Unsubscribed with the link.",
-        folder="link", received_at=datetime.now(UTC),
+        folder="link", received_at=now,
     ).on_conflict_do_nothing(index_elements=[InboundEvent.sender_account_id, InboundEvent.message_id]))  # fmt: skip
+    from services import mirror
+
+    await mirror.stopped(session, enrollment.id, "unsubscribe", f"link:{enrollment.id}", now)  # on the lead's Coldbrew email
     await session.commit()
     added = False
     if lead.email:

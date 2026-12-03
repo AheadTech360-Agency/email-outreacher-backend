@@ -6,6 +6,7 @@ fixed (FR-030):
   failed_send           a lead's latest send failed and nothing has gone out to them since (last 14 days)
   missing_variable      a lead paused because a step uses a variable that's empty for them
   overdue               a lead's next send is more than a day late, with the likely reason
+  auto_paused           the campaign paused itself (3 bounces in a row, or its ICP was archived)
 """
 
 import re
@@ -48,6 +49,11 @@ async def campaign_attention(session: AsyncSession, sequence: Sequence, now: dat
         latest = {run.enrollment_id: (run, order) for run, order in runs}
 
     items: list[dict[str, Any]] = []
+
+    # Paused by itself (specs/010-coldbrew-own-sending US4): three bounces in a row, or its ICP archived. Starting it
+    # again clears this.
+    if sequence.status == "paused" and sequence.pause_reason:
+        items.append({"kind": "auto_paused", "reason": sequence.pause_reason})
 
     # Mailboxes it sends from that can't sign in: the ones its leads are on, and the ones it chose.
     in_use = {e.sender_account_id for e, _ in enrollments.values() if e.status in ("active", "paused") and e.sender_account_id}

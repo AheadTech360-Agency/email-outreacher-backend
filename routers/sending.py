@@ -54,8 +54,10 @@ async def _deps(
     writer: EmailWriter | None = Depends(get_optional_writer),
     links: IcpCampaignRepo = Depends(get_icp_campaign_repo),
 ) -> outreach.Deps:
+    # The sequencer is None without CHEAPSEQUENCER_API_KEY: queueing and the Outbox run on Coldbrew's own sending
+    # (specs/010-coldbrew-own-sending); only the CheapSequencer pages below need it (503 without it).
     return outreach.Deps(workspace_id, sending, settings, profiles, prompts, products, library, exclusions, calls,
-                         lead_intel, _sequencer(sequencer), writer, links)  # fmt: skip
+                         lead_intel, sequencer, writer, links)  # fmt: skip
 
 
 @router.get("/settings", response_model=SendingSettingsOut)
@@ -78,6 +80,8 @@ async def save_settings(
     if values["sender_website"] and not outreach.looks_like_website(values["sender_website"]):
         raise HTTPException(status_code=422, detail="The website should look like aheadtech360.com or https://aheadtech360.com.")
     saved = await settings.save_sending(workspace_id, values)
+    if deps.sequencer is None:
+        return SendingSettingsOut(**saved, templates=[])
     try:
         templates = await outreach.sync_templates(deps)
     except SendingError as exc:
@@ -89,7 +93,7 @@ async def save_settings(
 async def campaigns(deps: outreach.Deps = Depends(_deps)) -> list[SendingCampaignOut]:
     """Coldbrew's campaigns in CheapSequencer, with how many leads Coldbrew queued into each."""
     try:
-        rows = await deps.sequencer.campaigns()
+        rows = await _sequencer(deps.sequencer).campaigns()
     except SendingError as exc:
         raise HTTPException(status_code=502, detail=exc.message) from exc
     counts = await deps.sending.queued_counts(deps.workspace_id)
@@ -104,6 +108,7 @@ async def campaigns(deps: outreach.Deps = Depends(_deps)) -> list[SendingCampaig
 @router.get("/campaigns/{campaign_id}/readiness", response_model=CampaignReadinessOut)
 async def campaign_readiness(campaign_id: str, deps: outreach.Deps = Depends(_deps)) -> CampaignReadinessOut:
     """On-demand, read-only diagnostics. Never activates a campaign or runs a paid model."""
+    _sequencer(deps.sequencer)
     try:
         summaries = await deps.sequencer.campaigns()
         if not any(c["id"] == campaign_id and (c.get("name") or "").startswith(outreach.CAMPAIGN_PREFIX) for c in summaries):
@@ -117,9 +122,10 @@ async def campaign_readiness(campaign_id: str, deps: outreach.Deps = Depends(_de
 
 @router.post("/queue", response_model=QueueOut)
 async def queue(body: QueueIn, deps: outreach.Deps = Depends(_deps)) -> QueueOut:
-    """Queue approved first emails and start their campaign if it's a draft. Paused campaigns stay paused."""
+    """Queue approved first emails on Coldbrew's own sending: each into its ICP's campaign, which starts if it's a
+    draft. Paused campaigns stay paused (specs/010-coldbrew-own-sending)."""
     try:
-        outcomes = await outreach.queue(deps, list(dict.fromkeys(body.email_ids)), set(body.risky_ok))
+        outcomes = await outreach.queue_own(deps, list(dict.fromkeys(body.email_ids)), set(body.risky_ok))
     except SendingError as exc:
         raise HTTPException(status_code=409, detail=exc.message) from exc
     return QueueOut(
@@ -131,7 +137,8 @@ async def queue(body: QueueIn, deps: outreach.Deps = Depends(_deps)) -> QueueOut
 @router.post("/follow-ups/run", response_model=FollowUpRunOut, dependencies=[Depends(require_manager)])
 async def run_follow_ups(deps: outreach.Deps = Depends(_deps)) -> FollowUpRunOut:
     """Check every lead's place in its campaign now and write the follow-ups that are nearly due.
-    This also runs on its own every 30 minutes."""
+    Only for leads queued through CheapSequencer; Coldbrew's own sending writes its follow-ups a day ahead itself."""
+    _sequencer(deps.sequencer)
     result = await outreach.run_follow_ups(deps)
     return FollowUpRunOut(checked=result.checked, written=result.written, ended=result.ended,
                           cost_usd=round(result.cost_usd, 4), notes=result.notes)  # fmt: skip
@@ -140,24 +147,28 @@ async def run_follow_ups(deps: outreach.Deps = Depends(_deps)) -> FollowUpRunOut
 
 async def _campaign_names(deps: outreach.Deps) -> dict[str, str]:
     """Coldbrew's campaigns by id. Raises SendingError when CheapSequencer can't be reached."""
-    return {c["id"]: c.get("name") or "" for c in await deps.sequencer.campaigns() if (c.get("name") or "").startswith(outreach.CAMPAIGN_PREFIX)}
+    return {c["id"]: c.get("name") or "" for c in await _sequencer(deps.sequencer).campaigns() if (c.get("name") or "").startswith(outreach.CAMPAIGN_PREFIX)}
 
 
 @router.get("/outbox", response_model=list[OutboxRowOut])
 async def outbox(deps: outreach.Deps = Depends(_deps)) -> list[OutboxRowOut]:
-    """Every lead Coldbrew queued, with its three emails and where the sequence stands, as of the
-    last follow-up check. Read from Coldbrew's own records; only the campaign names come from CheapSequencer."""
+    """Every lead Coldbrew queued, with its campaign's emails and where the sequence stands. Read from Coldbrew's own
+    records; only CheapSequencer campaigns' names come from CheapSequencer."""
     pairs = await deps.sending.outbox(deps.workspace_id)
-    try:
-        names = await _campaign_names(deps)
-    except SendingError:
-        names = {}
+    names = await deps.sending.own_campaign_names(deps.workspace_id)  # "own:<id>": Coldbrew's own campaigns
+    sizes = await deps.sending.own_campaign_emails(deps.workspace_id)  # how many emails each of those has
+    if deps.sequencer is not None and any(not (e.sequencer_campaign_id or "").startswith("own:") for e, _ in pairs):
+        try:
+            names |= await _campaign_names(deps)
+        except SendingError:
+            pass
     settings = await deps.settings.sending(deps.workspace_id)
     fallbacks = {s: settings[f"followup_fallback_{s}"] for s in outreach.FOLLOW_UPS}
     later = await deps.sending.follow_ups([lead.id for _, lead in pairs])
     rows = []
     for email, lead in pairs:
-        steps = outreach.outbox_steps(email, lead, {s: later[(lead.id, s)] for s in outreach.FOLLOW_UPS if (lead.id, s) in later}, fallbacks)
+        steps = outreach.outbox_steps(email, lead, {s: later[(lead.id, s)] for s in outreach.FOLLOW_UPS if (lead.id, s) in later}, fallbacks,
+                                     sizes.get(email.sequencer_campaign_id or "", 5))
         rows.append(OutboxRowOut(
             email_id=email.id, lead_id=lead.id, name=f"{lead.first_name or ''} {lead.last_name or ''}".strip() or (lead.email or ""),
             email=lead.email or "", title=lead.title or "", company=lead.company or "",
@@ -216,6 +227,7 @@ async def reply_thread(thread_id: str, deps: outreach.Deps = Depends(_deps)) -> 
 async def sync_campaigns(deps: outreach.Deps = Depends(_deps), _: CurrentUser = Depends(require_manager)) -> list[CampaignSyncOut]:
     """Give every ICP that's on in Lead Intel its "Coldbrew: <ICP>" campaign: link, rename or create
     (as a draft copy). Runs on its own when an ICP is created or renamed; this catches up the rest."""
+    _sequencer(deps.sequencer)
     out = []
     for icp in await deps.lead_intel.list_icps():
         if not icp.get("enabled", True):

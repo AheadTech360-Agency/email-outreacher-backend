@@ -2,7 +2,8 @@
 
 Live: two warming mailboxes trade their day's warm-up mail (target 3 on day one), so the panel's today matches the
 list and the status is Too early. Seeded (warm-up records written as the warmer writes them, since reaching these
-would take days of warming): Needs review, Ramping and Ready, failures, and the 30-day chart.
+would take days of warming): Needs review and Ready, failures, and the 30-day chart. No ramp: a mailbox warms at its
+full target from day one (user decision 2026-12-03).
 """
 
 from datetime import UTC, datetime, time, timedelta
@@ -55,16 +56,17 @@ def test_heavy_spam_needs_review(api) -> None:
     assert warm["status"] == _listed(api)[W1]["warmupStatus"] == "needs_review"
 
 
-def test_good_placement_while_ramping(api) -> None:
+def test_a_new_mailbox_warms_at_its_full_target_from_day_one(api) -> None:
     w1, _ = _warming(api)
-    _started(W1, 2)  # day 3: 3 + 2 × 2 = 7 a day, working up to 20
+    _started(W1, 0)  # its first day: the 20 set, not a ramp from 3
+    assert _listed(api)[W1]["warmupTargetToday"] == 20
     seed_warmup(W2, W1, sent_at=datetime.now(UTC) - timedelta(days=1), landed_in="inbox", replied=True, count=12)
     warm = mailbox_panel(api, w1["id"])["warmup"]
-    assert (warm["targetToday"], warm["dailyTarget"], warm["daysLeft"]) == (7, 20, 7)
-    assert (warm["received7d"], warm["replied7d"], warm["status"]) == (12, 12, "ramping")
+    assert (warm["targetToday"], warm["dailyTarget"], warm["daysLeft"]) == (20, 20, 0)
+    assert (warm["received7d"], warm["replied7d"], warm["status"]) == (12, 12, "ready")
 
 
-def test_past_the_ramp_with_good_placement_is_ready(api) -> None:
+def test_good_placement_is_ready(api) -> None:
     w1, _ = _warming(api)
     _started(W1, 30)
     seed_warmup(W2, W1, sent_at=datetime.now(UTC) - timedelta(days=2), landed_in="inbox", count=18)

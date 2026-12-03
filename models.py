@@ -1103,6 +1103,9 @@ class Sequence(Base):
     # email | linkedin | instagram (migration 0041): what it sends and from which accounts.
     channel: Mapped[str] = mapped_column(Text, server_default="email")
     lead_intel_icp_id: Mapped[UUID | None] = mapped_column(Uuid, default=None)
+    # Bounces in a row since its last sent email; at 3 it pauses itself (migration 0055, specs/010-coldbrew-own-sending).
+    bounce_streak: Mapped[int] = mapped_column(SmallInteger, server_default="0", default=0)
+    pause_reason: Mapped[str | None] = mapped_column(Text, default=None)
     schedule: Mapped[dict] = mapped_column(JSONB)
     # The campaign's rules (0047, specs/002-sending-rules). Server defaults are today's behaviour, for campaigns made
     # before; the API sets new campaigns' defaults (routers/campaigns.py).

@@ -11,7 +11,6 @@ from dependencies import (
     get_icp_profile_repo,
     get_lead_intel_icp_writer,
     get_lead_intel_repo,
-    get_optional_sequencer,
     get_product_repo,
     get_prompt_repo,
     get_workspace_id,
@@ -21,8 +20,6 @@ from dependencies import (
 from lead_intel import LeadIntelRepo
 from lead_intel_writes import LeadIntelIcpWriter
 from schemas import ICP_SOURCES, Icp, IcpCreateIn, IcpProfileIn, IcpProfileOut
-from services import outreach
-from services.sending import SendingError, SequencerClient
 
 
 router = APIRouter(prefix="/icps", tags=["icps"])
@@ -74,28 +71,26 @@ def _validated(body: IcpCreateIn) -> dict:
     }
 
 
-async def _campaign_note(sequencer: SequencerClient | None, links: IcpCampaignRepo, icp_id: UUID, name: str) -> str | None:
-    """Give the ICP its CheapSequencer campaign. A failure never undoes the ICP; it's reported instead."""
-    if sequencer is None:
-        return None
+async def _campaign_note(links: IcpCampaignRepo, icp: dict) -> str | None:
+    """Give the ICP its campaign on Coldbrew's own sending, in every workspace (specs/010-coldbrew-own-sending; it
+    replaced CheapSequencer's). A failure never undoes the ICP; it's reported instead, and the next send tick makes it."""
     try:
-        return (await outreach.ensure_campaign(sequencer, links, icp_id, name)).note
-    except SendingError as exc:
-        return f"Campaign not set up: {exc.message} Use \"Set up campaigns\" on the Mailboxes page to try again."
+        return await links.own_sync(icp)
+    except Exception as exc:  # noqa: BLE001 - the ICP is saved either way
+        return f"Campaign not set up: {exc.__class__.__name__}. It's made on the next sending pass."
 
 
 @router.post("", response_model=Icp, status_code=201)
 async def create_icp(
     body: IcpCreateIn,
     writer: LeadIntelIcpWriter = Depends(get_lead_intel_icp_writer),
-    sequencer: SequencerClient | None = Depends(get_optional_sequencer),
     links: IcpCampaignRepo = Depends(get_icp_campaign_repo),
     _: object = Depends(require_runner),
     scope: Scope = Depends(get_scope),
 ) -> Icp:
     """Add a new ICP to Lead Intel's icps table, which this app keeps using after Lead Intel shuts down.
     Companies for it come from Google Maps or Apollo searches, not from Lead Intel's matching. A Prospector's ICP is
-    theirs, and gets no CheapSequencer campaign: they don't send (Management sets one up later if it's used)."""
+    theirs, and gets no campaign at once: they don't send (the next sending pass makes one)."""
     created_by = get_settings().lead_intel_icp_created_by
     if not created_by:
         raise HTTPException(status_code=503, detail="LEAD_INTEL_ICP_CREATED_BY is not set")
@@ -104,7 +99,7 @@ async def create_icp(
         raise HTTPException(status_code=409, detail="An ICP with this name already exists in Lead Intel")
     row = await writer.add_icp(created_by, values)
     await scope.created("icp", row["id"])
-    note = None if scope.limited else await _campaign_note(sequencer, links, row["id"], row["name"])
+    note = None if scope.limited else await _campaign_note(links, row)
     return Icp.model_validate({**row, "company_count": 0, "profile": None, "campaign_note": note, "can_edit": True})
 
 
@@ -116,7 +111,6 @@ async def update_icp(
     writer: LeadIntelIcpWriter = Depends(get_lead_intel_icp_writer),
     lead_intel: LeadIntelRepo = Depends(get_lead_intel_repo),
     profiles: IcpProfileRepo = Depends(get_icp_profile_repo),
-    sequencer: SequencerClient | None = Depends(get_optional_sequencer),
     links: IcpCampaignRepo = Depends(get_icp_campaign_repo),
     _: object = Depends(require_runner),
     scope: Scope = Depends(get_scope),
@@ -132,7 +126,7 @@ async def update_icp(
     # Read it back the usual way, so the answer matches GET /icps/{id} (company count, profile).
     row = await lead_intel.get_icp(icp_id)
     by_id = await profiles.get_many(workspace_id, [icp_id]) if workspace_id else {}
-    note = None if scope.limited else await _campaign_note(sequencer, links, icp_id, row["name"])
+    note = None if scope.limited else await _campaign_note(links, row)
     return Icp.model_validate({**row, "profile": by_id.get(icp_id), "campaign_note": note, **await scope.flags("icp", icp_id)})
 
 
@@ -194,19 +188,6 @@ async def _icp_out(icp_id: UUID, workspace_id: UUID | None, lead_intel: LeadInte
     return Icp.model_validate({**row, "profile": by_id.get(icp_id), "campaign_note": note})
 
 
-async def _retire(sequencer: SequencerClient | None, links: IcpCampaignRepo, icp_id: UUID) -> str | None:
-    """Archive the ICP's campaign first, so an ICP is never archived or deleted while its campaign still has leads."""
-    if sequencer is None:
-        return "CHEAPSEQUENCER_API_KEY isn't set, so its campaign wasn't touched."
-    try:
-        name = await outreach.retire_campaign(sequencer, links, icp_id)
-    except outreach.CampaignBusy as exc:
-        raise HTTPException(status_code=409, detail=exc.message) from exc
-    except SendingError as exc:
-        raise HTTPException(status_code=502, detail=f"Nothing was changed. {exc.message}") from exc
-    return f'Its campaign "{name}" was archived in CheapSequencer.' if name else None
-
-
 @router.post("/{icp_id}/archive", response_model=Icp)
 async def archive_icp(
     icp_id: UUID,
@@ -214,19 +195,18 @@ async def archive_icp(
     writer: LeadIntelIcpWriter = Depends(get_lead_intel_icp_writer),
     lead_intel: LeadIntelRepo = Depends(get_lead_intel_repo),
     profiles: IcpProfileRepo = Depends(get_icp_profile_repo),
-    sequencer: SequencerClient | None = Depends(get_optional_sequencer),
     links: IcpCampaignRepo = Depends(get_icp_campaign_repo),
     _: object = Depends(require_runner),
     scope: Scope = Depends(get_scope),
 ) -> Icp:
-    """Turn the ICP off (its `enabled` flag in Lead Intel) and archive its campaign. Its leads, companies
-    and history stay; Restore brings it back. Refused while its campaign still has leads in a sequence. A Prospector
-    archives only an ICP they created (one shared with them may be in use elsewhere)."""
+    """Turn the ICP off (its `enabled` flag in Lead Intel) and pause its campaign, so its emails stop. Its leads,
+    companies and history stay; Restore brings it back. A Prospector archives only an ICP they created (one shared
+    with them may be in use elsewhere)."""
     await scope.check("icp", icp_id, owner=True)
-    if not await lead_intel.get_icp(icp_id):
+    if not (icp := await lead_intel.get_icp(icp_id)):
         raise HTTPException(status_code=404, detail="ICP not found")
-    note = await _retire(sequencer, links, icp_id)
     await writer.update_icp(icp_id, {"enabled": False})
+    note = await _campaign_note(links, {**icp, "enabled": False})
     return await _icp_out(icp_id, workspace_id, lead_intel, profiles, note)
 
 
@@ -237,17 +217,16 @@ async def restore_icp(
     writer: LeadIntelIcpWriter = Depends(get_lead_intel_icp_writer),
     lead_intel: LeadIntelRepo = Depends(get_lead_intel_repo),
     profiles: IcpProfileRepo = Depends(get_icp_profile_repo),
-    sequencer: SequencerClient | None = Depends(get_optional_sequencer),
     links: IcpCampaignRepo = Depends(get_icp_campaign_repo),
     _: object = Depends(require_runner),
     scope: Scope = Depends(get_scope),
 ) -> Icp:
-    """Turn an archived ICP back on and give it a campaign again (a new draft copy; not for a Prospector's own)."""
+    """Turn an archived ICP back on, with its campaign back as a draft (not at once for a Prospector's own)."""
     await scope.check("icp", icp_id, owner=True)
     row = await writer.update_icp(icp_id, {"enabled": True})
     if row is None:
         raise HTTPException(status_code=404, detail="ICP not found")
-    note = None if scope.limited else await _campaign_note(sequencer, links, icp_id, row["name"])
+    note = None if scope.limited else await _campaign_note(links, row)
     return await _icp_out(icp_id, workspace_id, lead_intel, profiles, note)
 
 
@@ -256,7 +235,6 @@ async def delete_icp(
     icp_id: UUID,
     writer: LeadIntelIcpWriter = Depends(get_lead_intel_icp_writer),
     lead_intel: LeadIntelRepo = Depends(get_lead_intel_repo),
-    sequencer: SequencerClient | None = Depends(get_optional_sequencer),
     links: IcpCampaignRepo = Depends(get_icp_campaign_repo),
     access: AccessRepo = Depends(get_access_repo),
     _: object = Depends(require_manager),
@@ -272,9 +250,9 @@ async def delete_icp(
         raise HTTPException(status_code=409, detail=f"{icp['name']} has {businesses} Lead Intel businesses in it, so it can't be deleted. Archive it instead.")
     if sending := await links.sending(icp_id):
         raise HTTPException(status_code=409, detail=f"{sending} emails for {icp['name']} are queued or sent, so it can't be deleted. Archive it instead.")
-    await _retire(sequencer, links, icp_id)
     if not await writer.delete_icp(icp_id):
         raise HTTPException(status_code=409, detail=f"{icp['name']} couldn't be deleted: Lead Intel has businesses in it now. Archive it instead.")
+    await links.own_archive(icp_id)  # its own campaigns stop for good, kept for their history
     await links.detach(icp_id)
     await access.forget("icp", icp_id)
     await links.forget(icp_id)

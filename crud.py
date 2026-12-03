@@ -12,7 +12,7 @@ from sqlalchemy.orm import aliased, defer, load_only
 
 from models import (
     Company, CompanyPage, Email, EmailFeedback, ExampleEmail, IcpCampaign, IcpProfile, Product, Settings, Insight, Lead, Post, Prompt, PromptVersion, ProviderCall, Stakeholder,
-    Bounce, Exclusion, Job, QueuedAddress, QuickstartRun, SendEvent, SmartList, SmartListMember, User, Workspace, WorkspaceCompany, WorkspaceMember, FALLBACK_2, FALLBACK_3, FALLBACK_4, FALLBACK_5,
+    Bounce, Exclusion, Job, QueuedAddress, QuickstartRun, SendEvent, Sequence, SequenceStep, SmartList, SmartListMember, User, Workspace, WorkspaceCompany, WorkspaceMember, FALLBACK_2, FALLBACK_3, FALLBACK_4, FALLBACK_5,
 )  # fmt: skip
 from services.apify import Employee, FetchedPost, linkedin_slug, search_name
 from services.cost_estimate import DEFAULT_ESTIMATE, upgrade as upgrade_estimate
@@ -51,6 +51,27 @@ class IcpCampaignRepo:
 
     async def unlink(self, icp_id: UUID) -> None:
         await self.session.execute(delete(IcpCampaign).where(IcpCampaign.lead_intel_icp_id == icp_id))
+        await self.session.commit()
+
+    async def own_sync(self, icp: dict[str, Any]) -> str | None:
+        """The ICP's campaign on Coldbrew's own sending, in every workspace, at once (specs/010-coldbrew-own-sending
+        US2): made, renamed, paused (archived ICP) or back to a draft (restored). Returns what to tell the person."""
+        from services.own_sending import sync_icp_campaign
+
+        done = []
+        for ws in list(await self.session.scalars(select(Workspace.id))):
+            _, what = await sync_icp_campaign(self.session, ws, icp)
+            done.append(what)
+        name = (icp.get("name") or "").strip()
+        said = {"made": f'Campaign "{name}" is ready in Sending, with its four emails. It starts when its first lead is queued.',
+                "renamed": f'Its campaign was renamed to "{name}".', "paused": f'Its campaign "{name}" was paused.',
+                "restored": f'Its campaign "{name}" is back, as a draft. It starts when a lead is queued.'}  # fmt: skip
+        return next((said[w] for w in ("made", "restored", "paused", "renamed") if w in done), f'Its campaign is "{name}".' if done else None)
+
+    async def own_archive(self, icp_id: UUID) -> None:
+        """A deleted ICP's own campaigns stop for good (archived), kept for their history."""
+        await self.session.execute(update(Sequence).where(Sequence.lead_intel_icp_id == icp_id, Sequence.status != "archived")
+                                   .values(status="archived", pause_reason=None))  # fmt: skip
         await self.session.commit()
 
     async def usage(self, icp_id: UUID) -> dict[str, int]:
@@ -753,6 +774,7 @@ class SendingRepo:
             .join(Lead, Lead.id == Email.lead_id)
             .where(
                 Email.workspace_id == workspace_id, Email.step == 1, Email.sequencer_campaign_id.is_not(None),
+                ~Email.sequencer_campaign_id.startswith("own:"),  # Coldbrew's own sending keeps these itself
                 or_(Email.sequence_status.is_(None), Email.sequence_status.in_(("queued", "active"))),
             )
             .options(
@@ -843,6 +865,20 @@ class SendingRepo:
             .limit(limit)
         )
         return [(e, lead) for e, lead in await self.session.execute(query)]
+
+    async def own_campaign_names(self, workspace_id: UUID) -> dict[str, str]:
+        """Coldbrew's own email campaigns by the id the Outbox keeps ("own:<id>"), for their names."""
+        rows = await self.session.execute(select(Sequence.id, Sequence.name).where(Sequence.workspace_id == workspace_id, Sequence.channel == "email"))
+        return {f"own:{sid}": name for sid, name in rows}
+
+    async def own_campaign_emails(self, workspace_id: UUID) -> dict[str, int]:
+        """How many emails each of Coldbrew's own email campaigns has ("own:<id>"), for the Outbox's steps."""
+        rows = await self.session.execute(
+            select(Sequence.id, func.count(SequenceStep.id)).join(SequenceStep, SequenceStep.sequence_id == Sequence.id)
+            .where(Sequence.workspace_id == workspace_id, Sequence.channel == "email", SequenceStep.action == "email")
+            .group_by(Sequence.id)
+        )  # fmt: skip
+        return {f"own:{sid}": int(n) for sid, n in rows}
 
     async def leads_by_email(self, workspace_id: UUID, emails: list[str]) -> dict[str, Lead]:
         """The workspace's leads with these email addresses, by lowercased address."""

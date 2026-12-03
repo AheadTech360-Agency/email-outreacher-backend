@@ -60,6 +60,9 @@ def build(supabase: dict[str, str], ssl_cert_file: Path) -> dict[str, str]:
         "OWN_SENDING_LIVE": "true",
         "OWN_WARMUP_LIVE": "true",
         "WEBHOOKS_ALLOW_HTTP": "true",  # specs/008-security-team: the tests' local webhook receiver is http on 127.0.0.1
+        # Who new ICPs are "created by" in Lead Intel's table (a plain id there): fictional, so POST /icps works
+        # (specs/010-coldbrew-own-sending: an ICP gets its campaign at once).
+        "LEAD_INTEL_ICP_CREATED_BY": "00000000-0000-4000-8000-0000000e2e01",
         "OWN_SOCIAL_LIVE": "false",
         # Ticks run on demand (harness tick), never on a timer, and nothing is queued: no Redis.
         "CELERY_BROKER_URL": "memory://",

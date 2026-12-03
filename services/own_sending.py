@@ -40,7 +40,7 @@ WEBHOOK_EVENTS = {"reply": "reply", "bounce": "bounce", "unsubscribe": "unsubscr
 from models import (
     Email, Enrollment, InboundEvent, Lead, Persona, QueuedAddress, SenderAccount, SenderUsage, Sequence, SequenceStep, StepRun, StepVariant,
 )  # fmt: skip
-from services import mail_check, notify
+from services import mail_check, mirror, notify
 from services.own_rules import address_keys
 from services.own_settings import DEFAULTS as SETTINGS_DEFAULTS, load_all as load_settings
 from services.own_mail import MissingValue, Outgoing, build_message, classify, full_text, in_window, next_send_time, render, reply_subject
@@ -56,37 +56,123 @@ READ_LIMIT = 300  # emails read per folder per tick
 
 # ---------- One campaign per ICP ----------
 
-# A new ICP campaign: the email Coldbrew wrote and approved, then two follow-ups Coldbrew writes for each lead.
+# A new ICP campaign, like CheapSequencer's (specs/010-coldbrew-own-sending): the email Coldbrew wrote and approved,
+# then four follow-ups Coldbrew writes for each lead a day ahead. Day 1, 3, 6, 10 and 16 (outreach.SCHEDULE).
 ICP_CAMPAIGN_STEPS = [
     {"step_order": 1, "delay_days": 0, "thread_mode": "new", "subject": "{{email1Subject}}", "body": "{{email1Body}}"},
     {"step_order": 2, "delay_days": 2, "thread_mode": "reply", "subject": "", "body": "{{followUp}}"},
     {"step_order": 3, "delay_days": 3, "thread_mode": "reply", "subject": "", "body": "{{followUp}}"},
+    {"step_order": 4, "delay_days": 4, "thread_mode": "reply", "subject": "", "body": "{{followUp}}"},
 ]
+# The fifth email these campaigns had for a while before launch (user decision 2026-12-03: three follow-ups).
+_OLD_FIFTH = {"step_order": 5, "delay_days": 6, "thread_mode": "reply", "subject": "", "body": "{{followUp}}"}
+ICP_OFF = "Its ICP is archived"
+
+
+async def _icp_lock(session: AsyncSession, workspace_id: UUID) -> None:
+    from sqlalchemy import text
+
+    await session.execute(text("select pg_advisory_xact_lock(hashtext(:key))"), {"key": f"coldbrew:icp-campaigns:{workspace_id}"})
+
+
+async def _new_icp_campaign(session: AsyncSession, workspace_id: UUID, icp: dict[str, Any]) -> Sequence:
+    from services.own_mail import DEFAULT_SCHEDULE
+
+    row = Sequence(workspace_id=workspace_id, name=(icp.get("name") or "ICP").strip(), status="draft",
+                   lead_intel_icp_id=icp["id"], schedule=dict(DEFAULT_SCHEDULE))  # fmt: skip
+    session.add(row)
+    await session.flush()
+    session.add_all([SequenceStep(sequence_id=row.id, **step) for step in ICP_CAMPAIGN_STEPS])
+    return row
+
+
+async def _upgrade_icp_steps(session: AsyncSession, workspace_id: UUID) -> None:
+    """ICP campaigns get the first email and three follow-ups. Made with three steps: step 4 is added. Made with five:
+    step 5 goes, unless an email already went out on it (its leads then finish after email 4). Only campaigns still
+    exactly as made are touched (a campaign someone changed is theirs); leads who already finished stay finished."""
+    old = ICP_CAMPAIGN_STEPS[:3]
+    five = [*ICP_CAMPAIGN_STEPS, _OLD_FIFTH]
+    rows = (await session.execute(
+        select(SequenceStep).join(Sequence, Sequence.id == SequenceStep.sequence_id)
+        .where(Sequence.workspace_id == workspace_id, Sequence.lead_intel_icp_id.is_not(None), Sequence.channel == "email")
+        .order_by(SequenceStep.sequence_id, SequenceStep.step_order)
+    )).scalars().all()  # fmt: skip
+    by_campaign: dict[UUID, list[SequenceStep]] = {}
+    for s in rows:
+        by_campaign.setdefault(s.sequence_id, []).append(s)
+    for sequence_id, steps in by_campaign.items():
+        shape = [{"step_order": s.step_order, "delay_days": s.delay_days, "thread_mode": s.thread_mode, "subject": s.subject, "body": s.body} for s in steps]
+        if shape == old:
+            session.add_all([SequenceStep(sequence_id=sequence_id, **step) for step in ICP_CAMPAIGN_STEPS[3:]])
+        elif shape == five and await session.scalar(select(func.count()).select_from(StepRun).where(StepRun.step_id == steps[-1].id)) == 0:
+            await session.delete(steps[-1])
 
 
 async def ensure_icp_campaigns(session: AsyncSession, workspace_id: UUID, icps: list[dict[str, Any]]) -> int:
     """Every enabled ICP has a campaign in this workspace, like CheapSequencer's "Coldbrew: <ICP name>" ones: any
-    missing is made, as a draft (nothing starts on its own). Matched by the ICP's id, so renaming either keeps them
-    together. Returns how many were made. Serialised per workspace, so two pages loading at once never make two."""
-    from sqlalchemy import text
-
-    from services.own_mail import DEFAULT_SCHEDULE
-
-    await session.execute(text("select pg_advisory_xact_lock(hashtext(:key))"), {"key": f"coldbrew:icp-campaigns:{workspace_id}"})
+    missing is made, as a draft (it starts when its first lead is queued). Matched by the ICP's id, so renaming either
+    keeps them together. Returns how many were made. Serialised per workspace, so two pages loading at once never make
+    two."""
+    await _icp_lock(session, workspace_id)
     have = set(await session.scalars(select(Sequence.lead_intel_icp_id).where(Sequence.workspace_id == workspace_id,
                                                                                Sequence.lead_intel_icp_id.is_not(None))))  # fmt: skip
     made = 0
     for icp in icps:
         if not icp.get("enabled", True) or icp["id"] in have:
             continue
-        row = Sequence(workspace_id=workspace_id, name=(icp.get("name") or "ICP").strip(), status="draft",
-                       lead_intel_icp_id=icp["id"], schedule=dict(DEFAULT_SCHEDULE))  # fmt: skip
-        session.add(row)
-        await session.flush()
-        session.add_all([SequenceStep(sequence_id=row.id, **step) for step in ICP_CAMPAIGN_STEPS])
+        await _new_icp_campaign(session, workspace_id, icp)
         made += 1
+    await _upgrade_icp_steps(session, workspace_id)
     await session.commit()
     return made
+
+
+async def sync_icp_campaign(session: AsyncSession, workspace_id: UUID, icp: dict[str, Any]) -> tuple[Sequence | None, str]:
+    """The ICP's campaign in this workspace, at once when the ICP is saved (specs/010-coldbrew-own-sending US2):
+    made if missing, renamed with the ICP, paused when the ICP is archived, back to a draft when it's restored from
+    archived. A campaign someone paused stays paused. Returns it and what happened (made | renamed | paused | restored
+    | unchanged)."""
+    await _icp_lock(session, workspace_id)
+    row = await session.scalar(select(Sequence).where(Sequence.workspace_id == workspace_id, Sequence.lead_intel_icp_id == icp["id"],
+                                                      Sequence.channel == "email").order_by(Sequence.created_at).limit(1))  # fmt: skip
+    enabled, name = icp.get("enabled", True), (icp.get("name") or "ICP").strip()
+    what = "unchanged"
+    if row is None:
+        if not enabled:
+            await session.commit()
+            return None, what
+        row, what = await _new_icp_campaign(session, workspace_id, icp), "made"
+    else:
+        if row.name != name:
+            row.name, what = name, "renamed"
+        if not enabled and row.status == "active":
+            row.status, row.pause_reason, what = "paused", ICP_OFF, "paused"
+        elif enabled and row.status == "archived":
+            row.status, row.pause_reason, what = "draft", None, "restored"
+        elif enabled and row.status == "paused" and row.pause_reason == ICP_OFF:
+            row.status, row.pause_reason, what = "draft", None, "restored"
+    await _upgrade_icp_steps(session, workspace_id)
+    await session.commit()
+    return row, what
+
+
+async def activate_if_ready(session: AsyncSession, sequence: Sequence, now: datetime | None = None) -> str | None:
+    """Queueing means sending (as with CheapSequencer): a draft campaign starts once it has leads and a connected
+    mailbox to send from. Returns a note when it can't send yet, else None. A paused one stays paused."""
+    now = now or datetime.now(UTC)
+    if sequence.status == "active":
+        return None
+    if sequence.status != "draft":
+        why = f" ({sequence.pause_reason})" if sequence.pause_reason else ""
+        return f'Queued, but the campaign "{sequence.name}" is {sequence.status}{why}. Start it on the Sending page to send.'
+    if not await campaign_mailboxes(session, sequence):
+        return f'Queued, but there\'s no connected sending mailbox for "{sequence.name}" yet. Connect one and it starts.'
+    sequence.status, sequence.bounce_streak, sequence.pause_reason = "active", 0, None
+    for e in await session.scalars(select(Enrollment).where(Enrollment.sequence_id == sequence.id, Enrollment.status == "active")):
+        if e.next_run_at is None or e.next_run_at < now:
+            e.next_run_at = next_send_time(sequence.schedule, now)
+    await session.commit()
+    return None
 
 
 # ---------- Putting leads in ----------
@@ -96,9 +182,13 @@ async def ensure_icp_campaigns(session: AsyncSession, workspace_id: UUID, icps: 
 class EnrollOutcome:
     added: int = 0
     skipped: dict[str, int] = field(default_factory=dict)
+    # Each lead's result: None when it was added, else why not (the Queue button reports it per email).
+    results: dict[UUID, str | None] = field(default_factory=dict)
 
-    def skip(self, reason: str) -> None:
+    def skip(self, reason: str, lead_id: UUID | None = None) -> None:
         self.skipped[reason] = self.skipped.get(reason, 0) + 1
+        if lead_id is not None:
+            self.results[lead_id] = reason
 
 
 def needs_first_email(steps: list[SequenceStep]) -> bool:
@@ -160,24 +250,24 @@ async def enroll(session: AsyncSession, workspace_id: UUID, sequence: Sequence, 
         address = (lead.email or "").strip().lower()
         keys = address_keys(lead.email, lead.domain)  # the address, its domain and every parent domain (FR-011)
         if not address:
-            out.skip("No email address")
+            out.skip("No email address", lead.id)
         elif lead.id in here:
-            out.skip("Already in this campaign")
+            out.skip("Already in this campaign", lead.id)
         elif lead.id in running:
-            out.skip("In another running campaign")
+            out.skip("In another running campaign", lead.id)
         elif lead.id in answered:
-            out.skip("Already replied, bounced or unsubscribed")
+            out.skip("Already replied, bounced or unsubscribed", lead.id)
         elif is_bounced(keys):
-            out.skip("On the bounce list")
+            out.skip("On the bounce list", lead.id)
         elif is_excluded(keys):
-            out.skip("On the do-not-contact list")
+            out.skip("On the do-not-contact list", lead.id)
         elif wants_email and lead.id not in firsts:
-            out.skip("No approved Coldbrew email for them yet")
+            out.skip("No approved Coldbrew email for them yet", lead.id)
         else:
             sender = await pick_sender(session, sequence)
             if sender is None:
                 chose = bool(sequence.sender_tags or sequence.sender_ids)
-                out.skip("No connected mailbox in this campaign" if chose else "No connected mailbox to send from")
+                out.skip("No connected mailbox in this campaign" if chose else "No connected mailbox to send from", lead.id)
                 continue
             first = firsts.get(lead.id)
             claimed = await session.scalar(
@@ -186,17 +276,21 @@ async def enroll(session: AsyncSession, workspace_id: UUID, sequence: Sequence, 
                 .on_conflict_do_nothing(index_elements=[QueuedAddress.email]).returning(QueuedAddress.email)
             )  # fmt: skip
             if claimed is None:
-                out.skip("Queued before (nobody is emailed twice)")
+                out.skip("Queued before (nobody is emailed twice)", lead.id)
                 continue
-            session.add(Enrollment(
+            enrollment = Enrollment(
                 workspace_id=workspace_id, sequence_id=sequence.id, lead_id=lead.id, sender_account_id=sender.id,
                 email_id=first.id if first else None, status="active", next_step_order=1,
                 next_run_at=next_send_time(sequence.schedule, now),
-            ))  # fmt: skip
+            )  # fmt: skip
+            session.add(enrollment)
+            await session.flush()
             if first is not None:
                 first.status, first.queued_at = "queued", now  # Coldbrew won't write or queue them again
-            await session.flush()
+                first.sequencer_inbox_email = sender.from_email  # the Outbox shows the mailbox it goes from
+                await mirror.enrolled(session, first, sequence.id, enrollment.id, now)
             out.added += 1
+            out.results[lead.id] = None
     await session.commit()
     return out
 
@@ -293,10 +387,33 @@ def permanent_refusal(exc: Exception, address: str | None) -> str | None:
     return None
 
 
+BOUNCE_STREAK_LIMIT = 3  # bounces in a row that pause a campaign (specs/010-coldbrew-own-sending US4)
+BOUNCE_STREAK_REASON = f"{BOUNCE_STREAK_LIMIT} bounces in a row"
+
+
+async def bounced(session: AsyncSession, sequence_id: UUID | None) -> int:
+    """One more bounce in a row for this campaign; at the limit an active campaign pauses itself, with the reason. A
+    sent email resets the count (`delivered`), so only back-to-back bounces pause it. Returns the count. Not committed."""
+    if sequence_id is None:
+        return 0
+    streak = int(await session.scalar(update(Sequence).where(Sequence.id == sequence_id)
+                                      .values(bounce_streak=func.least(Sequence.bounce_streak + 1, 32000)).returning(Sequence.bounce_streak)) or 0)  # fmt: skip
+    if streak >= BOUNCE_STREAK_LIMIT:
+        await session.execute(update(Sequence).where(Sequence.id == sequence_id, Sequence.status == "active")
+                              .values(status="paused", pause_reason=BOUNCE_STREAK_REASON))  # fmt: skip
+    return streak
+
+
+async def delivered(session: AsyncSession, sequence_id: UUID) -> None:
+    """A campaign email went out: the bounces-in-a-row count starts again. Not committed."""
+    await session.execute(update(Sequence).where(Sequence.id == sequence_id, Sequence.bounce_streak != 0).values(bounce_streak=0))
+
+
 async def _bounced_at_send(session: AsyncSession, enrollment: Enrollment, lead: Lead, step: SequenceStep, account: SenderAccount,
                            subject: str, body: str, answer: str, now: datetime, variant: dict | None = None) -> None:  # fmt: skip
     """Record a send the receiving server refused for good: the step run, the address on the bounce list, and a bounce
-    event (its trigger stops the lead where the campaign's stop-on-bounce rule is on)."""
+    event (its trigger stops the lead where the campaign's stop-on-bounce rule is on), one more bounce in a row for the
+    campaign, and the bounce on the lead's Coldbrew email."""
     run = StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
                   status="bounced", subject=subject, body=body, error=answer[:500], **(variant or {}))  # fmt: skip
     session.add(run)
@@ -306,6 +423,8 @@ async def _bounced_at_send(session: AsyncSession, enrollment: Enrollment, lead: 
         message_id=f"<bounce-{run.id}@coldbrew.local>", from_email=(lead.email or "").lower(), subject=subject[:500],
         snippet=answer[:280], folder="send", received_at=now,
     ).on_conflict_do_nothing(index_elements=[InboundEvent.sender_account_id, InboundEvent.message_id]))  # fmt: skip
+    await bounced(session, enrollment.sequence_id)
+    await mirror.stopped(session, enrollment.id, "bounce", str(run.id), now)
     await session.commit()
     await BounceRepo(session).add("email", lead.email or "", "send_refused", detail=answer, sequence_id=enrollment.sequence_id, lead_id=lead.id)
     if enrollment.status == "active":  # stop-on-bounce off: not stopped by the rule, but the bounce list keeps it unsent
@@ -352,6 +471,61 @@ async def _follow_up(session: AsyncSession, enrollment: Enrollment, lead: Lead, 
     ):  # fmt: skip
         earlier.setdefault(order, body)
     return await write(session, lead, first, step.step_order, earlier)
+
+
+WRITE_AHEAD_LIMIT = 50  # follow-ups written per tick at most (each is one AI call)
+
+
+@dataclass
+class WriteAheadSummary:
+    written: int = 0
+    failed: int = 0
+    notes: list[str] = field(default_factory=list)
+
+
+async def write_ahead(session: AsyncSession, write: FollowUpWriter | None, now: datetime | None = None,
+                      limit: int = WRITE_AHEAD_LIMIT) -> WriteAheadSummary:  # fmt: skip
+    """Follow-ups are written before they're due, not as they go (specs/010-coldbrew-own-sending US3): each active lead
+    of an active email campaign whose next step is a {{followUp}} due within the workspace's lead time (Settings,
+    "followup_lead_hours", a day unless changed) and not written yet gets it written now and kept on the lead. The send
+    then uses that text (`_follow_up` reads it first). Leads who replied, bounced or unsubscribed are stopped, so
+    they're never written for."""
+    from sqlalchemy import exists
+
+    from crud import SettingsRepo
+
+    now = now or datetime.now(UTC)
+    out = WriteAheadSummary()
+    if write is None:
+        return out
+    written = exists().where(Email.lead_id == Enrollment.lead_id, Email.step == SequenceStep.step_order)
+    rows = (await session.execute(
+        select(Enrollment, SequenceStep)
+        .join(Sequence, Sequence.id == Enrollment.sequence_id)
+        .join(SequenceStep, and_(SequenceStep.sequence_id == Enrollment.sequence_id, SequenceStep.step_order == Enrollment.next_step_order))
+        .where(Enrollment.status == "active", Sequence.status == "active", Sequence.channel == "email", Enrollment.email_id.is_not(None),
+               Enrollment.next_run_at.is_not(None), Enrollment.next_run_at <= now + timedelta(hours=72),  # 72: the longest lead time
+               SequenceStep.step_order.between(2, 5), SequenceStep.body.contains("followUp"), ~written)
+        .order_by(Enrollment.next_run_at).limit(limit)
+    )).all()  # fmt: skip
+    hours: dict[UUID, int] = {}
+    for enrollment, step in rows:
+        if enrollment.workspace_id not in hours:
+            hours[enrollment.workspace_id] = int((await SettingsRepo(session).sending(enrollment.workspace_id))["followup_lead_hours"])
+        if enrollment.next_run_at - timedelta(hours=hours[enrollment.workspace_id]) > now:
+            continue
+        lead = await session.get(Lead, enrollment.lead_id)
+        if lead is None:
+            continue
+        text, why = await _follow_up(session, enrollment, lead, step, write)
+        if text is None:
+            out.failed += 1
+            if why and why not in out.notes:
+                out.notes.append(why)
+        else:
+            out.written += 1
+    await session.commit()
+    return out
 
 
 async def _usage_today(session: AsyncSession, account_id: UUID, today) -> int:
@@ -575,8 +749,10 @@ async def send_due(
             await session.commit()
             continue
 
-        session.add(StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
-                            status="sent", message_id=message_id, subject=subject, body=body, **tagged))  # fmt: skip
+        sent_run = StepRun(workspace_id=enrollment.workspace_id, ran_at=now, enrollment_id=enrollment.id, step_id=step.id, sender_account_id=account.id,
+                           status="sent", message_id=message_id, subject=subject, body=body, **tagged)  # fmt: skip
+        session.add(sent_run)
+        await session.flush()
         await session.execute(
             insert(SenderUsage).values(sender_account_id=account.id, day=today, sent=1)
             .on_conflict_do_update(index_elements=[SenderUsage.sender_account_id, SenderUsage.day], set_={"sent": SenderUsage.sent + 1})
@@ -584,14 +760,17 @@ async def send_due(
         enrollment.thread_message_id = enrollment.thread_message_id or message_id
         if sequence.id in limits:
             sent_by_campaign[sequence.id] = sent_by_campaign.get(sequence.id, 0) + 1
-        if step.step_order == 1 and enrollment.email_id:
-            await session.execute(update(Email).where(Email.id == enrollment.email_id).values(status="sent", sent_at=now))
+        await delivered(session, sequence.id)
+        # Coldbrew's side (specs/010-coldbrew-own-sending US5): the first email's place in the sequence, the follow-up
+        # marked sent, and the lead's timeline.
+        await mirror.sent(session, enrollment, step.step_order, str(sent_run.id), now)
         following = await session.scalar(
             select(SequenceStep).where(SequenceStep.sequence_id == sequence.id, SequenceStep.step_order > step.step_order)
             .order_by(SequenceStep.step_order).limit(1)
         )  # fmt: skip
         if following is None:
             enrollment.status, enrollment.next_run_at = "completed", None
+            await mirror.finished(session, enrollment)
         else:
             enrollment.next_step_order = following.step_order
             enrollment.next_run_at = next_send_time(sequence.schedule, now + timedelta(days=following.delay_days), rng)
@@ -750,6 +929,13 @@ async def read_inboxes(
                     await inbox.after_auto_tag(session, conversation_id, new, now)
             out.recorded[inbound.type] = out.recorded.get(inbound.type, 0) + 1
             sequence_id = enrollment.sequence_id if enrollment else None
+            # Coldbrew's side (specs/010-coldbrew-own-sending): why the lead's emails stopped, on their first email and
+            # timeline; a bounce notice is one more bounce in a row for the campaign. An auto-reply stops nothing.
+            if enrollment is not None and inbound.type in mirror.STOPS:
+                await mirror.stopped(session, enrollment.id, inbound.type, str(new), inbound.received_at)
+                if inbound.type == "bounce":
+                    await bounced(session, sequence_id)
+                await session.commit()
             if inbound.type == "bounce":
                 await BounceRepo(session).add("email", inbound.failed_recipient or lead.email or "", "delivery_notice",
                                               detail=inbound.snippet, sequence_id=sequence_id, lead_id=lead.id)  # fmt: skip

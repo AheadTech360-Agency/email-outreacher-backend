@@ -17,7 +17,7 @@ from services.access import AccessRepo, Scope
 from dependencies import (
     get_access_repo, get_scope, require_runner,
     get_icp_campaign_repo, get_icp_profile_repo, get_lead_intel_icp_writer, get_lead_intel_repo, get_optional_anthropic,
-    get_optional_sequencer, get_prompt_repo, get_provider_call_repo, get_smart_list_repo, get_website_reader, require_manager, require_workspace_id,
+    get_prompt_repo, get_provider_call_repo, get_smart_list_repo, get_website_reader, require_manager, require_workspace_id,
 )  # fmt: skip
 from lead_intel import LeadIntelRepo
 from lead_intel_writes import LeadIntelIcpWriter
@@ -31,7 +31,6 @@ from services import smart_lists
 from services.apify import search_name
 from services.people_csv import export_csv
 from services.prompts import DEFAULTS
-from services.sending import SequencerClient
 from services.website import WebsiteReader
 
 router = APIRouter(prefix="/smart-lists", tags=["smart lists"])
@@ -375,7 +374,6 @@ async def create_icp_from_list(
     repo: SmartListRepo = Depends(get_smart_list_repo),
     writer: LeadIntelIcpWriter = Depends(get_lead_intel_icp_writer),
     profiles: IcpProfileRepo = Depends(get_icp_profile_repo),
-    sequencer: SequencerClient | None = Depends(get_optional_sequencer),
     links: IcpCampaignRepo = Depends(get_icp_campaign_repo),
     manager: object = Depends(require_manager),
 ) -> SmartListOut:
@@ -388,7 +386,7 @@ async def create_icp_from_list(
         name=body.name.strip() or lst.name, industry=body.industry.strip() or lst.name, any_of=body.any_of,
         search_terms=body.search_terms, places=body.places,
     )  # fmt: skip
-    icp = await create_icp(icp_in, writer, sequencer, links, manager)
+    icp = await create_icp(icp_in, writer, links, manager)
     await profiles.upsert(workspace_id, icp.id, {"description": body.description.strip(), "titles": body.titles})
     lst.icp_draft, lst.lead_intel_icp_id = body.model_dump(), icp.id
     await repo.save(lst)

@@ -63,7 +63,7 @@ async def _send(now: datetime, live: bool = True) -> dict[str, Any]:
     from database import get_engine, get_sessionmaker
     from lead_intel import LeadIntelRepo
     from models import Workspace
-    from services.own_sending import ensure_icp_campaigns, send_due
+    from services.own_sending import ensure_icp_campaigns, send_due, write_ahead
 
     try:
         async with get_sessionmaker()() as session, get_engine().connect() as conn:
@@ -72,6 +72,7 @@ async def _send(now: datetime, live: bool = True) -> dict[str, Any]:
                 icps = await LeadIntelRepo(conn).icp_names()
                 for workspace_id in await session.scalars(select(Workspace.id)):
                     await ensure_icp_campaigns(session, workspace_id, icps)
+                ahead = await write_ahead(session, stand_in_writer, now=now)  # like jobs.own_send: written a day ahead
                 s = await send_due(session, live=live, now=now, write_follow_up=stand_in_writer)
                 from services.subsequences import send_subsequences
 
@@ -79,7 +80,7 @@ async def _send(now: datetime, live: bool = True) -> dict[str, Any]:
             finally:
                 await conn.rollback()
         return {"kind": "send", "now": now.isoformat(), "live": live, "sent": s.sent, "dry_run": s.dry_run, "failed": s.failed, "bounced": s.bounced,
-                "skipped": s.skipped, "notes": s.notes, "subsequences_sent": b.sent}  # fmt: skip
+                "skipped": s.skipped, "notes": s.notes, "subsequences_sent": b.sent, "written_ahead": ahead.written}  # fmt: skip
     finally:
         await get_engine().dispose()
 

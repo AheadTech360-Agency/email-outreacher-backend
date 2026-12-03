@@ -42,6 +42,8 @@ def downgrade(revision: str) -> None:
 
 
 async def _create_lead_intel_tables() -> None:
+    from sqlalchemy import text
+
     from database import get_engine
     from lead_intel import lead_intel_metadata
 
@@ -49,8 +51,15 @@ async def _create_lead_intel_tables() -> None:
     try:
         async with engine.begin() as conn:
             await conn.run_sync(lead_intel_metadata.create_all)
+            await conn.execute(text(ICPS_DEFAULTS))
     finally:
         await engine.dispose()
+
+
+# Lead Intel's own icps table stamps a new ICP's id and times itself; Coldbrew's definitions don't say so, so the
+# harness copy is told here (specs/010-coldbrew-own-sending: tests create ICPs through POST /icps).
+ICPS_DEFAULTS = ("alter table public.icps alter column id set default gen_random_uuid(), "
+                 "alter column created_at set default now(), alter column updated_at set default now()")  # fmt: skip
 
 
 def create_lead_intel_tables() -> None:
@@ -77,6 +86,7 @@ async def _reset() -> None:
             await conn.execute(text("delete from vault.secrets where name like 'coldbrew/webhook/%'"))  # specs/008-security-team
             for table in ("identity_keys", "field_metadata", "businesses", "icps"):
                 await conn.execute(text(f'truncate public."{table}" cascade'))
+            await conn.execute(text(ICPS_DEFAULTS))  # a harness made before these defaults gets them too
     finally:
         await engine.dispose()
 

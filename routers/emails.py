@@ -657,7 +657,7 @@ async def update_email(
     if email.status == "sent":
         raise HTTPException(status_code=409, detail="This email was already sent")
     if email.status == "queued" or email.step > 1:
-        raise HTTPException(status_code=409, detail="This email is queued in CheapSequencer and can't be changed here")
+        raise HTTPException(status_code=409, detail="This email is queued in Coldbrew Sending and can't be changed here")
     if body.subject is not None:
         email.subject = body.subject.strip()
     if body.body is not None and body.body.strip() != (email.edited_body or email.body):

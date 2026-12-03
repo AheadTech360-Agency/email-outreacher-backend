@@ -13,11 +13,12 @@ from celery_app import app as celery
 from config import get_settings
 
 
-def test_beat_starts_the_follow_up_check_on_the_configured_interval() -> None:
-    entry = celery.conf.beat_schedule["follow-ups"]
-    assert entry["task"] == "coldbrew.check_follow_ups" == tasks.check_follow_ups.name
-    assert entry["schedule"] == float(get_settings().followup_check_seconds)
-    assert entry["options"]["expires"] == entry["schedule"]  # a stale queued check is dropped
+def test_beat_no_longer_runs_the_cheapsequencer_check() -> None:
+    """Coldbrew's own sending writes follow-ups a day ahead (specs/010-coldbrew-own-sending); CheapSequencer's check
+    is kept as a task but never scheduled, and own sending's scheduler is."""
+    assert all(e["task"] != tasks.check_follow_ups.name for e in celery.conf.beat_schedule.values())
+    entry = celery.conf.beat_schedule["own-send"]
+    assert entry["task"] == "coldbrew.own_send" and entry["schedule"] == float(get_settings().own_sending_tick_seconds)
 
 
 class Lock:

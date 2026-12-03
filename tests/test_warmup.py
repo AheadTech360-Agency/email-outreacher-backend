@@ -17,10 +17,14 @@ def account(**extra):
 NOW = datetime(2026, 11, 10, 16, 0, tzinfo=UTC)  # 11 am in New York
 
 
-def test_a_new_mailbox_ramps_up_to_its_target() -> None:
-    assert warmup.target_today(account(warmup_started_at=NOW), NOW) == 3
-    assert warmup.target_today(account(warmup_started_at=NOW - timedelta(days=4)), NOW) == 11
-    assert warmup.target_today(account(warmup_started_at=NOW - timedelta(days=60)), NOW) == 20  # never past the target
+def test_a_mailbox_warms_at_its_full_target_from_day_one() -> None:
+    """No ramp (user decision 2026-12-03): the number set is the number sent, whatever the workspace's old ramp says."""
+    from services.own_settings import Settings
+
+    assert warmup.target_today(account(warmup_started_at=NOW), NOW) == 20
+    assert warmup.target_today(account(warmup_started_at=NOW - timedelta(days=4)), NOW) == 20
+    assert warmup.target_today(account(warmup_started_at=None, warmup_daily_target=7), NOW) == 7
+    assert warmup.target_today(account(warmup_started_at=NOW), NOW, Settings(warmup_start_per_day=3, warmup_ramp_per_day=2)) == 20
 
 
 def test_sends_stay_in_the_window_and_stop_at_the_days_target() -> None:
@@ -52,11 +56,10 @@ def test_a_warm_up_email_reads_naturally_and_is_never_taken_for_a_campaign_reply
     assert classify(received) is None  # the campaign reply reader drops it by its warm-up header
 
 
-def test_the_workspace_settings_set_the_ramp_and_the_window() -> None:
+def test_the_workspace_settings_set_the_window() -> None:
     from services.own_settings import Settings
 
     s = Settings(warmup_start_per_day=5, warmup_ramp_per_day=5, warmup_timezone="Europe/London", warmup_start="08:00", warmup_end="12:00", warmup_days=[1, 2, 3, 4, 5])
-    assert warmup.target_today(account(warmup_started_at=NOW - timedelta(days=2)), NOW, s) == 15
     rng = random.Random(2)
     tuesday_9am_london = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
     assert any(warmup.send_now(0, 20, tuesday_9am_london, 5, rng, s.warmup_window) for _ in range(20))

@@ -4,7 +4,7 @@ Run them next to the API (see README):
     celery -A celery_app worker --loglevel=info      (on Windows add --pool=solo)
     celery -A celery_app beat --loglevel=info        (exactly one beat, or checks are scheduled twice)
 
-Beat starts the follow-up check every FOLLOWUP_CHECK_SECONDS (30 minutes by default).
+Beat starts own sending's scheduler, inbox reader and warmer (the CheapSequencer follow-up check is no longer scheduled).
 """
 
 import sys
@@ -29,12 +29,8 @@ app.conf.update(
     worker_prefetch_multiplier=1,
     broker_connection_retry_on_startup=True,
     beat_schedule={
-        "follow-ups": {
-            "task": "coldbrew.check_follow_ups",
-            "schedule": float(settings.followup_check_seconds),
-            # A check still queued when the next one is due is dropped, so a backlog never piles up.
-            "options": {"expires": float(settings.followup_check_seconds)},
-        },
+        # CheapSequencer's follow-up check ("follow-ups", coldbrew.check_follow_ups) is off: Coldbrew's own sending
+        # writes follow-ups a day ahead in own-send (specs/010-coldbrew-own-sending). The task is kept, not scheduled.
         # Coldbrew's own sending: the scheduler (dry run unless OWN_SENDING_LIVE) and the inbox reader.
         "own-send": {
             "task": "coldbrew.own_send",

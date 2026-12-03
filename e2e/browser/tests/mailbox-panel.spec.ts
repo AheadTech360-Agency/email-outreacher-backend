@@ -179,16 +179,16 @@ test.describe("warm-up", () => {
     }
   })
 
-  test("a warming mailbox's panel opens on Warm-up, with today's ramp and its status; the row shows the same status", async ({ page }) => {
+  test("a warming mailbox's panel opens on Warm-up, with today's target and its status; the row shows the same status", async ({ page }) => {
     await signIn(page, MANAGER)
     await page.goto("/config/warming")
     await expect(page.getByRole("listitem").filter({ hasText: WARM1 })).toContainText("Too early")
     await page.getByRole("button", { name: `Open ${WARM1}` }).click()
     const p = panel(page, WARM1)
     await expect(p.getByRole("tab", { name: "Warm-up" })).toHaveAttribute("aria-selected", "true")
-    await expect(p.getByText("0 of 3 today")).toBeVisible()
-    await expect(p.getByText("working up to 20 a day")).toBeVisible()
-    await expect(p.getByText("9 days left at the current ramp")).toBeVisible()
+    await expect(p.getByText("0 of 20 today")).toBeVisible() // its full target from day one (no ramp)
+    await expect(p.getByText("working up to")).toHaveCount(0)
+    await expect(p.getByText("left at the current ramp")).toHaveCount(0)
     await expect(p.getByRole("status", { name: "Warm-up status" })).toContainText("Too early")
     await expect(p.getByRole("button", { name: "Move to sending", exact: true })).toBeVisible()
   })

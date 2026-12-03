@@ -135,7 +135,7 @@ async def settle_apify_costs() -> dict[str, int]:
 async def own_send() -> dict:
     """One scheduler tick across every workspace: dry run unless OWN_SENDING_LIVE is on. Fresh event loop each time."""
     from models import Workspace
-    from services.own_sending import coldbrew_writer, ensure_icp_campaigns, send_due
+    from services.own_sending import coldbrew_writer, ensure_icp_campaigns, send_due, write_ahead
 
     settings = get_settings()
     writer = EmailWriter(settings.anthropic_api_key, base_url=settings.anthropic_base_url) if settings.anthropic_api_key else None
@@ -150,6 +150,8 @@ async def own_send() -> dict:
                 for workspace_id in await session.scalars(select(Workspace.id)):
                     await ensure_icp_campaigns(session, workspace_id, icps)
                 write = coldbrew_writer(writer, lead_intel) if writer else None
+                # Follow-ups due within the lead time are written first (a day ahead), then whatever is due goes out.
+                ahead = await write_ahead(session, write)
                 summary = await send_due(session, live=settings.own_sending_live, write_follow_up=write)
                 # Subsequence emails, in the same tick and within the same mailbox limits (specs/004-sequence-variants).
                 from services.subsequences import send_subsequences
@@ -165,7 +167,7 @@ async def own_send() -> dict:
                                                write=social_writer(writer, lead_intel) if writer else None)  # fmt: skip
             finally:
                 await conn.rollback()
-        return {"live": settings.own_sending_live, "sent": summary.sent, "dry_run": summary.dry_run,
+        return {"live": settings.own_sending_live, "written_ahead": ahead.written, "sent": summary.sent, "dry_run": summary.dry_run,
                 "failed": summary.failed, "skipped": summary.skipped, "subsequences_sent": branches.sent,
                 "social": {"live": settings.own_social_live, "sent": social.sent, "dry_run": social.dry_run, "failed": social.failed,
                            "skipped": social.skipped, "replies": social.replies, "notes": social.notes}}  # fmt: skip

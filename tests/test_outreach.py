@@ -145,6 +145,12 @@ class Sending:
     async def commit(self):
         pass
 
+    async def own_campaign_names(self, ws):
+        return {}  # Coldbrew's own campaigns: none here (CheapSequencer's are tested)
+
+    async def own_campaign_emails(self, ws):
+        return {}
+
     async def load_full(self, *rows):
         self.loaded = getattr(self, "loaded", []) + list(rows)
 

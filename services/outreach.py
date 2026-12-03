@@ -305,9 +305,70 @@ def day(when: datetime) -> str:
     return f"{when:%b} {when.day}, {when:%Y}"
 
 
+def _address(lead: Lead) -> str:
+    return (lead.email or "").strip().lower()
+
+
+async def _sort_for_queue(deps: Deps, email_ids: list[UUID], risky_ok: set[UUID]) -> tuple[list[QueueOutcome], dict[UUID, list[tuple[Email, Lead]]]]:
+    """The checks every queue makes, before any campaign: approved first emails only, nobody queued twice, risky and
+    website addresses only when confirmed, never anyone on the do-not-contact list, and an ICP to send them under.
+    Returns what was left out (and why) and the rest by ICP."""
+    pairs = await deps.sending.to_queue(deps.workspace_id, email_ids)
+    found = {e.id for e, _ in pairs}
+    outcomes = [QueueOutcome(i, "skipped", "Not an approved first email, or already queued") for i in email_ids if i not in found]
+    is_excluded = await deps.exclusions.matcher()
+    before = await deps.sending.queued_before(sorted({_address(lead) for _, lead in pairs if lead.email}))
+    seen: set[str] = set()
+    groups: dict[UUID, list[tuple[Email, Lead]]] = {}
+    for email, lead in pairs:
+        if lead.email and _address(lead) in before:
+            outcomes.append(QueueOutcome(email.id, "skipped", f"{lead.email} was already queued on {day(before[_address(lead)])}. Nobody is queued twice."))
+        elif lead.email and _address(lead) in seen:
+            outcomes.append(QueueOutcome(email.id, "skipped", f"{lead.email} is in this batch twice; it's queued once."))
+        elif not lead.email:
+            outcomes.append(QueueOutcome(email.id, "skipped", "The lead has no email address"))
+        elif lead.email_status in CONFIRM_FIRST and email.id not in risky_ok:
+            outcomes.append(QueueOutcome(email.id, "skipped", CONFIRM_FIRST[lead.email_status]))
+        elif hit := is_excluded(person_keys(lead.email, lead.domain)):
+            outcomes.append(QueueOutcome(email.id, "skipped", exclusion_note(hit)))
+        elif not lead.lead_intel_icp_id:
+            outcomes.append(QueueOutcome(email.id, "skipped", "The lead has no ICP, so there's no campaign to put it in"))
+        else:
+            seen.add(_address(lead))
+            groups.setdefault(lead.lead_intel_icp_id, []).append((email, lead))
+    return outcomes, groups
+
+
+async def queue_own(deps: Deps, email_ids: list[UUID], risky_ok: set[UUID] = frozenset()) -> list[QueueOutcome]:
+    """Queue approved first emails on Coldbrew's own sending (specs/010-coldbrew-own-sending US1), in place of
+    CheapSequencer: the same checks as before, then each ICP's leads go into that ICP's campaign (made at once if
+    it's missing) with its four emails on the schedule, from the connected sending mailboxes, and a draft campaign
+    starts. What the campaign refuses (bounce list, already answered, no mailbox...) comes back per email."""
+    from services import own_sending
+
+    session = deps.sending.session
+    outcomes, groups = await _sort_for_queue(deps, email_ids, risky_ok)
+    for icp_id, members in groups.items():
+        icp = await deps.lead_intel.get_icp(icp_id)
+        if icp is None:
+            outcomes += [QueueOutcome(e.id, "skipped", "Its ICP no longer exists, so there's no campaign to put it in") for e, _ in members]
+            continue
+        sequence, _ = await own_sending.sync_icp_campaign(session, deps.workspace_id, icp)
+        if sequence is None or sequence.status == "archived" or not icp.get("enabled", True):
+            outcomes += [QueueOutcome(e.id, "skipped", f"{icp['name']} is archived, so its campaign doesn't send. Restore it first.") for e, _ in members]
+            continue
+        result = await own_sending.enroll(session, deps.workspace_id, sequence, [lead.id for _, lead in members])
+        note = await own_sending.activate_if_ready(session, sequence) if result.added else None
+        for email, lead in members:
+            why = result.results.get(lead.id, "Not added")
+            outcomes.append(QueueOutcome(email.id, "queued", note, sequence.name) if why is None else QueueOutcome(email.id, "skipped", why))
+    return outcomes
+
+
 async def queue(deps: Deps, email_ids: list[UUID], risky_ok: set[UUID] = frozenset()) -> list[QueueOutcome]:
-    """Put approved first emails into their ICP's campaign, then activate it if it's still a draft. An email to a
-    risky address is left out unless a person confirmed that one (`risky_ok`)."""
+    """CheapSequencer's queue (no longer used by the API; kept for reference, specs/010-coldbrew-own-sending): put
+    approved first emails into their ICP's campaign, then activate it if it's still a draft. An email to a risky
+    address is left out unless a person confirmed that one (`risky_ok`)."""
     settings = await deps.settings.sending(deps.workspace_id)
     if not settings["sender_company"].strip() or not settings["sender_website"].strip():
         raise SendingError("Add the sender's company and website in Settings, under Sending, before queueing emails.")
@@ -636,13 +697,14 @@ class OutboxStep:
     sent_at: datetime | None
 
 
-def outbox_steps(email: Email, lead: Lead, later: dict[int, Email], fallbacks: dict[int, str]) -> list[OutboxStep]:
-    """The five emails as the lead gets them: emails 2 to 5 are the generic text until Claude writes them."""
+def outbox_steps(email: Email, lead: Lead, later: dict[int, Email], fallbacks: dict[int, str], emails: int = 5) -> list[OutboxStep]:
+    """The campaign's emails as the lead gets them (five on CheapSequencer; as many as its own campaign has on Coldbrew
+    Sending): the follow-ups are the generic text until Claude writes them."""
     sent = email.sequence_sent_count or 0
     ended = lead_state(email) not in ("queued", "sending")
     steps = [OutboxStep(1, email.subject, email.edited_body or email.body, "sent" if sent >= 1 else "skipped" if ended else "waiting",
                         True, email.sent_at)]  # fmt: skip
-    for step in FOLLOW_UPS:
+    for step in (s for s in FOLLOW_UPS if s <= emails):
         row = later.get(step)
         body = (row.edited_body or row.body) if row else first_name_in(fallbacks[step], lead.first_name or "")
         status = "sent" if sent >= step else "skipped" if ended else "waiting"

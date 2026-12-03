@@ -306,6 +306,9 @@ async def send_subsequences(session: AsyncSession, live: bool, now: datetime | N
             insert(SenderUsage).values(sender_account_id=account.id, day=today, sent=1)
             .on_conflict_do_update(index_elements=[SenderUsage.sender_account_id, SenderUsage.day], set_={"sent": SenderUsage.sent + 1})
         )  # fmt: skip
+        from services.own_sending import delivered
+
+        await delivered(session, enrollment.sequence_id)  # a sent email ends the campaign's bounces in a row
         following = await session.scalar(select(SubsequenceStep).where(SubsequenceStep.subsequence_id == sub.id,
                                                                        SubsequenceStep.step_order == step.step_order + 1))  # fmt: skip
         if following is None:

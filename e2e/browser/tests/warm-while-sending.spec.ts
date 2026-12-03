@@ -34,15 +34,15 @@ test("a manager turns on warming for a sending mailbox: the badge, three capacit
   await expect(toggle).toBeChecked()
   const lines = panel.getByRole("group", { name: "Capacity lines" })
   await expect(lines).toContainText("Warm-up")
-  await expect(lines).toContainText("0 of 3") // day one of the ramp
+  await expect(lines).toContainText("0 of 10") // its full warm-up target from day one (no ramp)
   await expect(lines).toContainText("Campaigns")
   await expect(lines).toContainText("0 of 30")
   await expect(lines).toContainText("Total")
-  await expect(lines).toContainText("0 of 33")
+  await expect(lines).toContainText("0 of 40")
   await expect(panel.getByRole("tab", { name: "Warm-up" })).toBeVisible()
   await page.keyboard.press("Escape")
   await expect(row).toContainText("Warming too")
-  await expect(page.getByRole("region", { name: "Sending capacity today" }).getByRole("group", { name: "Warm-up today" })).toContainText("of 3")
+  await expect(page.getByRole("region", { name: "Sending capacity today" }).getByRole("group", { name: "Warm-up today" })).toContainText("of 10")
 })
 
 test("Sales sees the switch but can't change it", async ({ page }) => {

@@ -1,6 +1,6 @@
 """specs/007-warm-while-sending US1, US2, US5 (FR-001–FR-006): a sending mailbox that keeps warming while it sends.
 
-send1 sends campaigns (limit 5). warm1 and warm2 are warming mailboxes, 10 days into their ramp (target 6). With
+send1 sends campaigns (limit 5). warm1 and warm2 are warming mailboxes (target 6). With
 send1's switch on (warm-up target 3), one day of hourly warm ticks (18:00–23:00 UTC, where the warmer reaches its
 target exactly) runs alongside the campaign's sends. Reply percent is 0, so every warm-up email counted is one the
 warmer started.
@@ -117,8 +117,8 @@ def test_capacity_lines(api) -> None:
     assert (capacity(api)["warmupSentToday"], capacity(api)["warmupTarget"]) == (0, 0)
 
 
-def test_pool_moves_keep_the_ramp(api, clock) -> None:
-    """US4 (FR-004, FR-010): a warming mailbox 9 days into its ramp moves to sending and back without starting over."""
+def test_pool_moves_keep_the_target(api, clock) -> None:
+    """US4 (FR-004, FR-010): a warming mailbox moves to sending and back and keeps its warm-up target (no ramp)."""
     w = add_sender(api, W1, pool="warming", warmup_daily_target=30, warmup_reply_percent=0)
     add_sender(api, W2, pool="warming", warmup_reply_percent=0)
     execute("update outreach.eo_sender_accounts set warmup_started_at = now() - interval '9 days' - interval '1 hour' where from_email = :a", a=W1)
@@ -126,13 +126,13 @@ def test_pool_moves_keep_the_ramp(api, clock) -> None:
     def listed() -> dict:
         return {s["fromEmail"]: s for s in ok(api.get("/senders"))}[W1]
 
-    assert listed()["warmupTargetToday"] == 21  # 3 + 2 × 9
+    assert listed()["warmupTargetToday"] == 30  # its own target, from day one
     ok(api.patch(f"/senders/{w['id']}/pool", json={"pool": "sending"}))
     assert (listed()["warmWhileSending"], listed()["warmupTargetToday"]) == (False, 0)  # off by default: it stops warming
     before = _warm("f.from_email = :a", a=W1)
     _warm_day(clock)
     assert _warm("f.from_email = :a", a=W1) == before
     ok(_switch(api, w["id"], True))
-    assert listed()["warmupTargetToday"] == 21  # its ramp, not a new one
+    assert listed()["warmupTargetToday"] == 30
     ok(api.patch(f"/senders/{w['id']}/pool", json={"pool": "warming"}))
-    assert (listed()["pool"], listed()["warmWhileSending"], listed()["warmupTargetToday"]) == ("warming", True, 21)
+    assert (listed()["pool"], listed()["warmWhileSending"], listed()["warmupTargetToday"]) == ("warming", True, 30)

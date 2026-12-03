@@ -761,6 +761,8 @@ async def set_status(campaign_id: UUID, body: StatusIn, workspace_id: UUID = Dep
         for e in await session.scalars(select(Enrollment).where(Enrollment.sequence_id == row.id, Enrollment.status == "active")):
             if e.next_run_at is None or e.next_run_at < now:
                 e.next_run_at = next_send_time(row.schedule, now)
+        # Started again by a person: the bounces in a row count starts over (specs/010-coldbrew-own-sending US4).
+        row.bounce_streak, row.pause_reason = 0, None
     row.status = body.status
     await session.commit()
     await session.refresh(row)

@@ -117,11 +117,9 @@ TAKES_PART = and_(SenderAccount.status == "ok",
 
 
 def target_today(account: SenderAccount, now: datetime, s: Settings = DEFAULTS) -> int:
-    """The day's warm-up sends: a new mailbox starts at the workspace's start-per-day and adds its ramp each day, up to
-    the mailbox's own target."""
-    started = account.warmup_started_at or now
-    days = max(0, (now - started).days)
-    return min(account.warmup_daily_target, s.warmup_start_per_day + s.warmup_ramp_per_day * days)
+    """The day's warm-up sends: the mailbox's own daily target, from its first day (user decision 2026-12-03: no ramp).
+    The workspace's start-per-day and ramp settings are kept in the database but no longer used."""
+    return account.warmup_daily_target
 
 
 def send_now(sent_today: int, target: int, now: datetime, tick_minutes: int, rng: random.Random, window: dict | None = None) -> bool:
