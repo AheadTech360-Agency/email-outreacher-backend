@@ -26,7 +26,7 @@ import ssl
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Awaitable, Callable
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from sqlalchemy import ARRAY, Text, and_, bindparam, case, false, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -207,16 +207,10 @@ async def campaign_mailboxes(session: AsyncSession, sequence: Sequence) -> list[
     return list(await session.scalars(query.order_by(SenderAccount.created_at)))
 
 
-async def pick_sender(session: AsyncSession, sequence: Sequence) -> SenderAccount | None:
+def pick_sender(senders: list[SenderAccount], load: dict[UUID, int]) -> SenderAccount:
     """The campaign's connected sending mailbox (never a warming one) with the most room: fewest active leads for its
-    daily limit. Only the campaign's own mailboxes when it chose some (specs/002-sending-rules FR-027)."""
-    senders = await campaign_mailboxes(session, sequence)
-    if not senders:
-        return None
-    load = dict((await session.execute(
-        select(Enrollment.sender_account_id, func.count()).where(Enrollment.sender_account_id.in_([s.id for s in senders]),
-                                                                Enrollment.status == "active").group_by(Enrollment.sender_account_id)
-    )).all())  # fmt: skip
+    daily limit (`load`: active leads by mailbox). Only the campaign's own mailboxes when it chose some
+    (specs/002-sending-rules FR-027)."""
     return min(senders, key=lambda s: (load.get(s.id, 0) / s.daily_limit, random.random()))
 
 
@@ -246,6 +240,10 @@ async def enroll(session: AsyncSession, workspace_id: UUID, sequence: Sequence, 
     is_excluded = await ExclusionRepo(session).matcher()
     is_bounced = await BounceRepo(session).matcher()
 
+    # The checks, in memory. Who passes them is claimed and enrolled together below, in a few round trips for the
+    # whole batch rather than several per lead (the database is far away: each trip is costly).
+    passing: list[tuple[Lead, str]] = []
+    in_batch: set[str] = set()
     for lead in leads:
         address = (lead.email or "").strip().lower()
         keys = address_keys(lead.email, lead.domain)  # the address, its domain and every parent domain (FR-011)
@@ -263,34 +261,56 @@ async def enroll(session: AsyncSession, workspace_id: UUID, sequence: Sequence, 
             out.skip("On the do-not-contact list", lead.id)
         elif wants_email and lead.id not in firsts:
             out.skip("No approved Coldbrew email for them yet", lead.id)
+        elif address in in_batch:
+            out.skip("Queued before (nobody is emailed twice)", lead.id)
         else:
-            sender = await pick_sender(session, sequence)
-            if sender is None:
-                chose = bool(sequence.sender_tags or sequence.sender_ids)
-                out.skip("No connected mailbox in this campaign" if chose else "No connected mailbox to send from", lead.id)
-                continue
-            first = firsts.get(lead.id)
-            claimed = await session.scalar(
-                insert(QueuedAddress).values(email=address, workspace_id=workspace_id, email_id=first.id if first else None,
-                                             campaign_id=f"own:{sequence.id}")
-                .on_conflict_do_nothing(index_elements=[QueuedAddress.email]).returning(QueuedAddress.email)
-            )  # fmt: skip
-            if claimed is None:
-                out.skip("Queued before (nobody is emailed twice)", lead.id)
-                continue
-            enrollment = Enrollment(
-                workspace_id=workspace_id, sequence_id=sequence.id, lead_id=lead.id, sender_account_id=sender.id,
-                email_id=first.id if first else None, status="active", next_step_order=1,
-                next_run_at=next_send_time(sequence.schedule, now),
-            )  # fmt: skip
-            session.add(enrollment)
-            await session.flush()
-            if first is not None:
-                first.status, first.queued_at = "queued", now  # Coldbrew won't write or queue them again
-                first.sequencer_inbox_email = sender.from_email  # the Outbox shows the mailbox it goes from
-                await mirror.enrolled(session, first, sequence.id, enrollment.id, now)
-            out.added += 1
-            out.results[lead.id] = None
+            in_batch.add(address)
+            passing.append((lead, address))
+    if not passing:
+        await session.commit()
+        return out
+
+    senders = await campaign_mailboxes(session, sequence)
+    if not senders:
+        chose = bool(sequence.sender_tags or sequence.sender_ids)
+        for lead, _ in passing:
+            out.skip("No connected mailbox in this campaign" if chose else "No connected mailbox to send from", lead.id)
+        await session.commit()
+        return out
+    load = dict((await session.execute(
+        select(Enrollment.sender_account_id, func.count()).where(Enrollment.sender_account_id.in_([s.id for s in senders]),
+                                                                Enrollment.status == "active").group_by(Enrollment.sender_account_id)
+    )).all())  # fmt: skip
+
+    # Nobody is emailed twice: every address is claimed in one statement; one claimed before (here or elsewhere) isn't.
+    rows = [{"email": address, "workspace_id": workspace_id, "email_id": firsts[lead.id].id if lead.id in firsts else None,
+             "campaign_id": f"own:{sequence.id}"} for lead, address in passing]  # fmt: skip
+    claimed = set(await session.scalars(
+        insert(QueuedAddress).values(rows).on_conflict_do_nothing(index_elements=[QueuedAddress.email]).returning(QueuedAddress.email)
+    ))  # fmt: skip
+
+    events = []
+    for lead, address in passing:
+        if address not in claimed:
+            out.skip("Queued before (nobody is emailed twice)", lead.id)
+            continue
+        sender = pick_sender(senders, load)  # counting the ones just added
+        load[sender.id] = load.get(sender.id, 0) + 1
+        first = firsts.get(lead.id)
+        enrollment = Enrollment(
+            id=uuid4(), workspace_id=workspace_id, sequence_id=sequence.id, lead_id=lead.id, sender_account_id=sender.id,
+            email_id=first.id if first else None, status="active", next_step_order=1,
+            next_run_at=next_send_time(sequence.schedule, now),
+        )  # fmt: skip
+        session.add(enrollment)
+        if first is not None:
+            first.status, first.queued_at = "queued", now  # Coldbrew won't write or queue them again
+            first.sequencer_inbox_email = sender.from_email  # the Outbox shows the mailbox it goes from
+            events.append(mirror.enrolled_event(first, sequence.id, enrollment.id, now))
+        out.added += 1
+        out.results[lead.id] = None
+    await session.flush()
+    await mirror.record(session, events)
     await session.commit()
     return out
 

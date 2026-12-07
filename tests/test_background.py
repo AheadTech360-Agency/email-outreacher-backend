@@ -56,6 +56,15 @@ def test_long_running_endpoints_refuse_to_run_inside_a_request(client) -> None:
     assert client.get("/api/v1/sources").status_code == 200  # everything else is untouched
 
 
+def test_queueing_may_run_inside_a_request_and_as_a_job(jobs) -> None:
+    """Queueing on Coldbrew's own sending is database work only: the page calls it directly (no wait for a free
+    worker), and starting it as a job still works."""
+    app.dependency_overrides.pop(refuse_inline)
+    r = jobs.client.post("/api/v1/sending/queue", headers=H, json={"emailIds": []})
+    assert r.status_code == 422  # the endpoint's own validation (at least one email), not the 409 guard
+    assert jobs.client.post("/api/v1/jobs", headers=H, json={"path": "/sending/queue", "body": {"emailIds": []}}).status_code == 202
+
+
 def test_a_job_is_recorded_and_handed_to_the_worker(jobs) -> None:
     r = jobs.client.post("/api/v1/jobs", headers=H, json={"path": "/pipeline/research", "body": {"companyIds": ["x"]}})
     assert r.status_code == 202

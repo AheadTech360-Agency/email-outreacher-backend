@@ -1,11 +1,13 @@
 """Database connections: the engine, a read-only connection for Lead Intel, and sessions for our tables."""
 
+import time
 from collections.abc import AsyncIterator
 from functools import lru_cache
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy.engine import make_url
+from sqlalchemy import event, exc
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from config import get_settings
@@ -49,7 +51,33 @@ def get_engine() -> AsyncEngine:
     }
     # A request can hold two connections at once (read-only for Lead Intel, read-write for ours),
     # so the pool is sized for that. Supabase's pooler multiplexes these onto its own connections.
-    return create_async_engine(url, connect_args=connect_args, pool_pre_ping=True, pool_size=10, max_overflow=20)
+    engine = create_async_engine(url, connect_args=connect_args, pool_size=10, max_overflow=20)
+    ping_when_idle(engine.sync_engine)
+    return engine
+
+
+# A connection used a moment ago is handed out as it is; one idle longer is checked first (a quick SELECT 1) and
+# replaced if the pooler dropped it. Checking every time (pool_pre_ping) cost a round trip on every request, and the
+# database is far away: hundreds of milliseconds each.
+PING_AFTER_IDLE_SECONDS = 30.0
+
+
+def ping_when_idle(engine: Engine) -> None:
+    @event.listens_for(engine, "checkin")
+    def _returned(dbapi_conn, record) -> None:  # noqa: ANN001
+        record.info["returned_at"] = time.monotonic()
+
+    @event.listens_for(engine, "checkout")
+    def _check(dbapi_conn, record, proxy) -> None:  # noqa: ANN001
+        returned = record.info.get("returned_at")
+        if returned is None or time.monotonic() - returned < PING_AFTER_IDLE_SECONDS:
+            return  # brand new, or used a moment ago
+        try:
+            alive = engine.dialect.do_ping(dbapi_conn)
+        except Exception as error:  # noqa: BLE001 - any failure means this connection is gone
+            raise exc.DisconnectionError() from error
+        if not alive:
+            raise exc.DisconnectionError()
 
 
 @lru_cache

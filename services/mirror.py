@@ -37,9 +37,25 @@ async def _event(session: AsyncSession, first: Email, kind: str, key: str, at: d
 
 
 async def enrolled(session: AsyncSession, first: Email, sequence_id: UUID, enrollment_id: UUID, now: datetime) -> None:
+    await record(session, [enrolled_event(first, sequence_id, enrollment_id, now)])
+
+
+def enrolled_event(first: Email, sequence_id: UUID, enrollment_id: UUID, now: datetime) -> dict[str, Any]:
+    """A lead went into a campaign: their first email shows it, and the "queued" event to record (see `record`)."""
     first.sequencer_campaign_id = campaign_ref(sequence_id)
     first.sequence_status, first.sequence_stop_reason = "queued", None
-    await _event(session, first, "queued", str(enrollment_id), now)
+    return _event_row(first, "queued", str(enrollment_id), now)
+
+
+def _event_row(first: Email, kind: str, key: str, at: datetime, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    return {"workspace_id": first.workspace_id, "email_id": first.id, "lead_id": first.lead_id, "type": kind, "provider": PROVIDER,
+            "provider_event_id": f"{PROVIDER}:{kind}:{key}", "payload": payload or {}, "occurred_at": at}  # fmt: skip
+
+
+async def record(session: AsyncSession, events: list[dict[str, Any]]) -> None:
+    """Several events in one statement; one recorded before is left as it was."""
+    if events:
+        await session.execute(insert(SendEvent).values(events).on_conflict_do_nothing(index_elements=[SendEvent.provider_event_id]))
 
 
 async def _first(session: AsyncSession, enrollment: Enrollment) -> Email | None:

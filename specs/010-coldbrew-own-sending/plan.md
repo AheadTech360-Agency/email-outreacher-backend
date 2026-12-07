@@ -81,3 +81,11 @@ What changed from the plan while building, and why:
 - **Three follow-ups by default**: ICP campaigns have 4 emails (waits 0, 2, 3, 4); a new campaign made in Sending starts with the same 4. The Outbox shows as many steps as the lead's campaign has (`SendingRepo.own_campaign_emails`); CheapSequencer rows keep 5.
 - **No warm-up ramp**: `warmup.target_today` is the mailbox's own daily target from day one. The workspace start-per-day and ramp settings stay in the database, unused, and leave the Settings page.
 - **CheapSequencer check**: stays off. CheapSequencer is closed, so the check would only call a closed service.
+
+## Speed and bulk approve (2026-12-07, user request)
+
+- **Approve all, and the ticked ones**: `POST /emails/approve` approves many first emails in one request (`EmailRepo.approve_many`). Only drafts and edited drafts change; approved, skipped, queued and sent ones stay as they are. Review has a checkbox per draft, "Approve N selected" and "Approve all N" (every draft under the current search and filters, on every page). Quick Start's button is now "Approve all", risky (catch-all) addresses included, since Queue still asks before sending to them.
+- **Queue runs in the request**: own sending's queue is database work only, so `/sending/queue` may be called directly (`background.ALSO_INLINE`) and the pages do. It no longer waits for a free worker behind the scheduler, warmer and inbox reader. Starting it as a job still works.
+- **Fewer round trips when queueing**: `own_sending.enroll` claims every address in one statement, picks mailboxes in memory (same rule: most room for its daily limit) and records the "queued" events in one statement, instead of several round trips per lead.
+- **No ping on every request**: the engine checks a pooled connection only if it sat idle for 30 seconds (`database.ping_when_idle`), not on every checkout (`pool_pre_ping`). Measured from the dev machine: 1,340ms to 750ms per short session.
+- **Not changed in code**: the API's distance from the database. The database is in Seoul and the Vercel functions run in iad1 (Washington); each query crosses the Pacific. Moving the Railway services and the Vercel function region near Seoul is the user's call.

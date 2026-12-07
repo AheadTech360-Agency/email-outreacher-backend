@@ -76,6 +76,11 @@ def long_running(path: str) -> str | None:
 # other one spends budget or changes the campaign setup, so it's for Management and admins.
 SALES_JOBS = {"/sending/queue", "/stakeholders/import-run"}  # an import sorts only for Management
 
+# Long-running ones that may also be called directly. Queueing on Coldbrew's own sending is database work only (no
+# CheapSequencer calls since specs/010-coldbrew-own-sending), so the pages call it straight away instead of waiting
+# for a free worker; starting it as a job still works.
+ALSO_INLINE = {"/sending/queue"}
+
 
 @dataclass(frozen=True)
 class JobContext:

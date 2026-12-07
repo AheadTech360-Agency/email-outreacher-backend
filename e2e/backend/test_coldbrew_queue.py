@@ -5,7 +5,7 @@ from harness import fixtures, mail
 from harness.settings import PORTS
 
 from backend.conftest import (
-    SENDER, add_sender, all_day, enrollments, execute, first_email, icp_campaign, lead_id, ok, query, queue_leads, send_events,
+    SENDER, add_sender, all_day, enrollments, execute, first_email, first_email_ids, icp_campaign, lead_id, ok, query, queue_leads, send_events,
     send_rounds,
 )  # fmt: skip
 
@@ -110,3 +110,38 @@ def test_with_no_mailbox_nothing_is_queued_and_it_can_be_queued_later(api, clock
     assert queue_leads(api, ["lead1"])["queued"] == 1
     assert icp_campaign(fresh["icp_id"])["status"] == "active"
     assert [str(r["lead_id"]) for r in query("select lead_id from outreach.eo_enrollments")] == [lead_id("lead1")]
+
+
+def test_approve_all_then_queue_at_once_spreads_the_leads_over_the_mailboxes(api, sales_api, clock, fresh) -> None:
+    """Review's Approve all (or the ticked ones) approves many drafts in one request; Queue then runs straight away in
+    the request (no worker), claiming and enrolling the whole batch together, each lead on the mailbox with most room."""
+    keys = ["lead1", "lead2", "lead3", "lead5"]
+    execute("update outreach.eo_emails set status = 'draft', approved_at = null where step = 1 and lead_id = any(:l)",
+            l=[lead_id(k) for k in keys[:3]])  # fmt: skip
+    execute("update outreach.eo_emails set status = 'skipped' where step = 1 and lead_id = :l", l=lead_id("lead5"))
+
+    approved = ok(sales_api.post("/emails/approve", json={"emailIds": first_email_ids(keys)}))  # Sales reviews and approves
+    assert sorted(approved["approved"]) == sorted(first_email_ids(keys[:3]))  # the skipped one is left as it was
+    for key in keys[:3]:
+        assert first_email(key)["status"] == "approved" and first_email(key)["approved_at"] is not None
+        assert query("select status from outreach.eo_leads where id = :l", l=lead_id(key))[0]["status"] == "approved"
+    assert first_email("lead5")["status"] == "skipped"
+    again = ok(sales_api.post("/emails/approve", json={"emailIds": first_email_ids(keys[:1])}))
+    assert again["approved"] == []  # already approved: nothing to do
+
+    add_sender(api, SENDER)
+    add_sender(api, "send2@coldbrew.test")
+    ok(api.get("/campaigns"))
+    campaign = icp_campaign(fresh["icp_id"])
+    all_day(campaign["id"])
+    out = ok(sales_api.post("/sending/queue", json={"emailIds": first_email_ids(keys[:3]) * 2}))  # sent twice: queued once
+    assert out["queued"] == 3 and all(r["status"] == "queued" for r in out["results"])
+    rows = enrollments(str(campaign["id"]))
+    assert set(rows) == {fixtures.LEADS[k].email for k in keys[:3]}
+    by_mailbox = [str(r["sender_account_id"]) for r in rows.values()]
+    assert len(set(by_mailbox)) == 2  # 3 leads over 2 mailboxes: 2 and 1
+    for key in keys[:3]:
+        assert send_events(key) == ["queued"]
+        assert query("select 1 from outreach.eo_queued_addresses where email = :e", e=fixtures.LEADS[key].email)
+    assert icp_campaign(fresh["icp_id"])["status"] == "active"
+    assert ok(sales_api.post("/sending/queue", json={"emailIds": first_email_ids(keys[:1])}))["queued"] == 0  # nobody twice

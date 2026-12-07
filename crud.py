@@ -2415,6 +2415,25 @@ class EmailRepo:
         ).first()
         return (row[0], row[1]) if row else None
 
+    async def approve_many(self, workspace_id: UUID, email_ids: list[UUID]) -> list[UUID]:
+        """Approve these first emails in one go, if they're still drafts (or edited drafts) in this workspace. Approved,
+        skipped, queued and sent ones are left as they are. Returns the ids it approved. Nothing is sent."""
+        if not email_ids:
+            return []
+        rows = (
+            await self.session.execute(
+                select(Email, Lead).join(Lead, Lead.id == Email.lead_id).where(
+                    Email.workspace_id == workspace_id, Email.id.in_(email_ids), Email.step == 1, Email.status.in_(("draft", "edited"))
+                )
+            )
+        ).all()
+        now = datetime.now(UTC)
+        for email, lead in rows:
+            email.status, email.approved_at = "approved", now
+            lead.status = "approved"
+        await self.session.commit()
+        return [email.id for email, _ in rows]
+
     async def insights(self, lead_ids: list[UUID]) -> dict[UUID, list[Insight]]:
         out: dict[UUID, list[Insight]] = {}
         if lead_ids:

@@ -51,6 +51,8 @@ from services.identity import identity_keys
 from models import Company, Email, Lead, Post, Stakeholder
 from schemas import (
     AddAsLeadsIn,
+    ApproveIn,
+    ApproveOut,
     EmailLeadOut,
     EmailOut,
     EmailBriefOut,
@@ -639,6 +641,14 @@ async def clear_rating(
     await feedback.clear(email_id)
     [out] = await _out(emails, [found], feedback)
     return out
+
+
+@router.post("/approve", response_model=ApproveOut)
+async def approve_emails(
+    body: ApproveIn, workspace_id: UUID = Depends(require_workspace_id), emails: EmailRepo = Depends(get_email_repo)
+) -> ApproveOut:
+    """Approve many first emails at once (Approve all, or the ticked ones). Only drafts change; approving doesn't send."""
+    return ApproveOut(approved=await emails.approve_many(workspace_id, list(dict.fromkeys(body.email_ids))))
 
 
 @router.patch("/{email_id}", response_model=EmailOut)

@@ -56,4 +56,4 @@ Tests first (each seen failing), short runs, no commits or pushes without the us
 - [X] T015 Unit tests, FE checks, `test_prospector` and route guards; update the CheapSequencer queue tests that assumed the old path.
 - [X] T016 Affected harness files, then one full run.
 - [X] T016a Three follow-ups by default, no warm-up ramp (user decisions 2026-12-03); affected tests updated.
-- [ ] T017 Research notes, PHR, report; push a branch (with the user's OK) and the production steps (migration 0055).
+- [X] T017 Research notes, PHR, report; push a branch (with the user's OK) and the production steps (migration 0055).

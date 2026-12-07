@@ -1477,6 +1477,14 @@ class EmailUpdateIn(ApiModel):
     status: Literal["draft", "approved", "skipped"] | None = None
 
 
+class ApproveIn(ApiModel):
+    email_ids: list[UUID] = Field(min_length=1, max_length=5000)
+
+
+class ApproveOut(ApiModel):
+    approved: list[UUID]  # the ones that were still drafts; the rest were left as they were
+
+
 # ---------- Feedback on generated emails ----------
 
 FeedbackTag = Literal[
